@@ -100,6 +100,17 @@ def sintetizar(textos, voz, carpeta, simultaneas=4, registro=print, corte=15):
         return None
     with ThreadPoolExecutor(max_workers=max(1, int(simultaneas))) as ex:
         rutas = list(ex.map(una, range(len(textos))))
+    # Segunda pasada, de una en una y con calma, para las que Microsoft cortó («ConnectionClosedBeforeAudio» suele
+    # ser por pedir varias a la vez): cada una que falte es un silencio en el doblaje
+    faltan = [k for k, r in enumerate(rutas) if not r and str(textos[k] or "").strip()]
+    if faltan and not cuenta["parar"] and len(faltan) <= max(2, len(textos) // 20) + 5:
+        time.sleep(5)
+        for k in faltan:
+            rutas[k] = una(k)
+            if rutas[k]:
+                with cerrojo:
+                    cuenta["mal"] -= 1
+        registro(f"[voz] segunda pasada: {sum(1 for k in faltan if rutas[k])} de {len(faltan)} recuperadas")
     fallan = sum(1 for t, r in zip(textos, rutas) if str(t or "").strip() and not r)
     if cuenta["parar"] and cuenta["mal"] <= tope:
         raise FalloDoblaje(f"la voz no responde ({corte} frases seguidas fallan)")

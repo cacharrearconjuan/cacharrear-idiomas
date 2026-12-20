@@ -877,3 +877,25 @@ class TestVoces(unittest.TestCase):
             self.assertEqual(doblar.elegir_voz("hi-IN-MadhurNeural"), "hi-IN-MadhurNeural")
             with self.assertRaises(doblar.FalloDoblaje):
                 doblar.elegir_voz("zh-CN-YunxiNeural")
+
+
+class TestSegundaPasada(unittest.TestCase):
+    def test_recupera_las_frases_que_corto_microsoft(self):
+        d = tempfile.mkdtemp()
+        veces = {}
+
+        def tts(t, v, r):
+            veces[t] = veces.get(t, 0) + 1
+            if t == "frase 3" and veces[t] <= 3:                # falla sus 3 intentos de la primera pasada
+                raise RuntimeError("ConnectionClosedBeforeAudio")
+            with open(r, "wb") as f:
+                f.write(b"x" * 500)
+        doblar.TTS = tts
+        try:
+            with mock.patch("time.sleep", lambda s: None):
+                rutas = doblar.sintetizar([f"frase {k}" for k in range(40)], "x", d, simultaneas=4,
+                                          registro=lambda *_: None)
+        finally:
+            doblar.TTS = None
+        self.assertTrue(all(rutas))
+        self.assertEqual(veces["frase 3"], 4)
