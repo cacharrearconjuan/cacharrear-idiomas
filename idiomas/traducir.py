@@ -1,0 +1,121 @@
+"""Traducción con Gemini: título y descripción (para buscar en cada idioma) y los subtítulos frase a frase,
+ajustados a los segundos que dura cada frase (isócronos: el doblaje tiene que caber), y los .srt."""
+import re
+
+from . import ia
+
+NOMBRES = {"en": "English (United States)", "pt-BR": "Brazilian Portuguese", "ar": "Modern Standard Arabic",
+           "fr": "French (France)", "zh-CN": "Simplified Chinese (Mainland China)", "hi": "Hindi (Devanagari script)"}
+URL = re.compile(r"https?://[^\s<>\"'«»()（）\[\]{}]+")
+CAPITULO = re.compile(r"^\s*\(?(\d{1,2}:)?\d{1,2}:\d{2}\)?", re.M)
+
+
+def _glosario(conf):
+    return ", ".join(conf.get("glosario_no_traducir") or [])
+
+
+def _urls(texto):
+    """Los enlaces del texto, sin la puntuación que se les pega al final («…/x.», «…/x)», «…/x。»)."""
+    return {u.rstrip(".,;:!?…。，、；：！？") for u in URL.findall(texto or "")}
+
+
+def metadatos(conf, titulo, descripcion, idiomas, registro=print):
+    """{idioma: {"titulo", "descripcion"}}: un título natural y con gancho en cada idioma (≤ 100 caracteres) y la
+    descripción entera (≤ 5000 bytes, el límite de YouTube), con los enlaces, los capítulos (00:00) y los hashtags
+    intactos. Una llamada por idioma: con los 6 juntos, la respuesta podía llegar cortada. El idioma que falle se
+    queda fuera (con su aviso) y los demás siguen."""
+    out = {}
+    for c in idiomas:
+        try:
+            out[c] = _metadatos_uno(conf, titulo, descripcion, c, registro)
+        except ia.FalloIA as ex:
+            registro(f"[traducir] título y descripción en {c}: {ex}")
+    return out
+
+
+def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
+    sistema = ("You are a professional YouTube localizer for a Spanish tech channel (PS5 scene, Windows, Fire TV, "
+               "home servers). Translate the video title and description from Spanish into each requested language. "
+               "Rules: the title must sound native and catchy in that language, max 100 characters, keep emojis; "
+               "never translate these terms: " + _glosario(conf) + ". In the description keep EVERY URL exactly as "
+               "it is, keep the chapter timestamps (00:00) at the start of their lines, keep hashtags as they are, "
+               "and translate everything else naturally. The description must stay under 4500 bytes in UTF-8 "
+               "(shorten the prose, never the links or chapters, if needed). Reply only with JSON: "
+               "{\"titulo\": \"...\", \"descripcion\": \"...\"}")
+    contenido = (f"Target language: {NOMBRES.get(c, c)} ({c})\n\n<titulo>\n" + titulo + "\n</titulo>\n\n<descripcion>\n"
+                 + (descripcion or "") + "\n</descripcion>")
+    urls = _urls(descripcion)
+    capitulos = len(CAPITULO.findall(descripcion or ""))
+
+    def validar(x):
+        t = " ".join(str((x or {}).get("titulo") or "").split())
+        if not t or len(t) > 100:
+            raise ia.FalloIA("título vacío o de más de 100 caracteres")
+        desc = str(x.get("descripcion") or "")
+        if descripcion and not desc.strip():
+            raise ia.FalloIA("descripción vacía")
+        if len(desc.strip().encode("utf-8")) > 5000:   # (en chino, hindi o árabe, cada letra son 2-3 bytes)
+            raise ia.FalloIA("descripción de más de 5000 bytes")
+        faltan = urls - _urls(desc)
+        if faltan:
+            raise ia.FalloIA(f"a la descripción le faltan {len(faltan)} enlaces")
+        if capitulos and len(CAPITULO.findall(desc)) < capitulos:
+            raise ia.FalloIA("a la descripción le faltan capítulos")
+    x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro)
+    return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip()}
+
+
+def frases(conf, lista, idioma, registro=print):
+    """[texto traducido] en el mismo orden que `lista` (las frases de fuente.agrupar), en tandas de unas 40.
+    Cada frase lleva su duración: se pide que, dicha en voz alta, quepa en esos segundos."""
+    sistema = ("You translate Spanish voice-over lines of a tech tutorial into " + NOMBRES.get(idioma, idioma) + " for "
+               "dubbing. Each line has an id and the seconds it lasts. Rules: natural spoken language, same meaning, "
+               "and SHORT enough to be said aloud at a normal pace within those seconds (be concise: French and "
+               "Hindi tend to run long). Never translate: " + _glosario(conf) + ". Keep numbers, versions and "
+               "button names. Reply only with JSON: {\"frases\": [{\"id\": 1, \"texto\": \"...\"}]}")
+    tam = int(conf["ia"].get("frases_por_tanda", 40))
+    out = {}
+    for k in range(0, len(lista), tam):
+        tanda = lista[k:k + tam]
+        ids = {f["id"] for f in tanda}
+        contenido = "\n".join(f"[{f['id']}] ({f['fin'] - f['ini']:.1f}s) {f['texto']}" for f in tanda)
+
+        def validar(o, ids=ids):
+            fs = (o or {}).get("frases")
+            if not isinstance(fs, list):
+                raise ia.FalloIA("sin «frases»")
+            vistos = {int(x.get("id")) for x in fs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
+                      and str(x.get("texto") or "").strip()}
+            if len(ids - vistos) > max(1, len(ids) // 10):
+                raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
+        o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+        for x in o["frases"]:
+            if isinstance(x, dict) and str(x.get("id", "")).isdigit():
+                out[int(x["id"])] = " ".join(str(x.get("texto") or "").split())
+    # Las que se quedaron sin traducir (como mucho 1 de cada 10): None. En el .srt van en español; en el doblaje no
+    # se leen con una voz extranjera: se oye a Juan
+    return [out.get(f["id"]) or None for f in lista]
+
+
+def _t(s):
+    ms = int(round(max(0.0, float(s)) * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def srt(lista, textos):
+    """Un .srt válido: numerado desde 1, tiempos hh:mm:ss,mmm que no se pisan y sin líneas vacías (una frase sin
+    traducir va en español)."""
+    bloques, n = [], 0
+    for k, (f, t) in enumerate(zip(lista, textos)):
+        t = " ".join(str(t or f.get("texto") or "").split())
+        if not t:
+            continue
+        fin = f["fin"]
+        if k + 1 < len(lista):
+            fin = min(fin, lista[k + 1]["ini"] - 0.01)
+        fin = max(fin, f["ini"] + 0.3)
+        if k + 1 < len(lista):
+            fin = min(fin, lista[k + 1]["ini"] - 0.01)
+        n += 1
+        bloques.append(f"{n}\n{_t(f['ini'])} --> {_t(fin)}\n{t}\n")
+    return "\n".join(bloques)

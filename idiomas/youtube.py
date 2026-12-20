@@ -1,0 +1,111 @@
+"""YouTube, solo lectura (youtube.readonly), con la clave del canal principal (YT_REFRESH_TOKEN_PRINCIPAL).
+
+Este proyecto nunca sube ni edita nada en YouTube: deja el paquete listo para arrastrarlo en YouTube Studio.
+"""
+import os
+import re
+
+from . import red
+
+TOKEN = "https://oauth2.googleapis.com/token"
+API = "https://www.googleapis.com/youtube/v3"
+DIRECTO_MIN_S = 45 * 60          # un «estreno» corto es un vídeo; un directo de verdad dura más
+
+
+class FalloYouTube(Exception):
+    pass
+
+
+def credenciales():
+    c = {k: os.environ.get(k, "").strip() for k in ("YT_CLIENT_ID", "YT_CLIENT_SECRET")}
+    c["YT_REFRESH_TOKEN"] = os.environ.get("YT_REFRESH_TOKEN_PRINCIPAL", "").strip()
+    return c if all(c.values()) else None
+
+
+def token_acceso():
+    cred = credenciales()
+    if not cred:
+        raise FalloYouTube("faltan los secretos YT_CLIENT_ID, YT_CLIENT_SECRET o YT_REFRESH_TOKEN_PRINCIPAL")
+    r = red.pedir(TOKEN, form={"client_id": cred["YT_CLIENT_ID"], "client_secret": cred["YT_CLIENT_SECRET"],
+                               "refresh_token": cred["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"},
+                  metodo="POST", timeout=30)
+    try:
+        j = r.json()
+    except ValueError:
+        j = {}
+    if not r.ok or not j.get("access_token"):
+        raise FalloYouTube(f"no se pudo renovar el acceso ({j.get('error') or r.error or r.status})")
+    return j["access_token"]
+
+
+def _segundos(dur):
+    m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", dur or "")
+    if not m:
+        return 0
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
+
+
+def _video(v):
+    sn, st, cd = v.get("snippet") or {}, v.get("status") or {}, v.get("contentDetails") or {}
+    seg = _segundos(cd.get("duration"))
+    return {"id": v["id"], "titulo": sn.get("title", ""), "descripcion": sn.get("description", ""),
+            "canal": sn.get("channelId", ""), "privacidad": st.get("privacyStatus", ""),
+            "emision": sn.get("liveBroadcastContent", "none"), "segundos": seg,
+            "directo": bool(v.get("liveStreamingDetails")) and seg >= DIRECTO_MIN_S,
+            "publicado": sn.get("publishedAt", "")}
+
+
+def videos(acceso, ids):
+    """Datos de esos vídeos (1 unidad de cuota por cada 50)."""
+    out = []
+    for k in range(0, len(ids), 50):
+        r = red.pedir(f"{API}/videos?part=snippet,status,contentDetails,liveStreamingDetails&id={','.join(ids[k:k + 50])}",
+                      cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
+        if not r.ok:
+            raise FalloYouTube(f"no se pudieron leer los vídeos ({r.error or r.status})")
+        out += [_video(v) for v in r.json().get("items") or []]
+    return out
+
+
+def subidas(acceso, n=15):
+    """Las últimas subidas del canal de la clave (3 unidades de cuota)."""
+    cab = {"Authorization": "Bearer " + acceso}
+    r = red.pedir(f"{API}/channels?part=id,contentDetails&mine=true", cabeceras=cab, timeout=30)
+    if not r.ok or not (r.json().get("items")):
+        raise FalloYouTube(f"no se pudo leer el canal ({r.error or r.status})")
+    item = r.json()["items"][0]
+    lista = item["contentDetails"]["relatedPlaylists"]["uploads"]
+    r = red.pedir(f"{API}/playlistItems?part=snippet&maxResults={n}&playlistId={lista}", cabeceras=cab, timeout=30)
+    if not r.ok:
+        raise FalloYouTube(f"no se pudieron leer las subidas ({r.error or r.status})")
+    ids = [((it.get("snippet") or {}).get("resourceId") or {}).get("videoId") for it in r.json().get("items") or []]
+    return item["id"], videos(acceso, [i for i in ids if i])
+
+
+def motivo_no_vale(v, conf, a_mano=False):
+    """"" si el vídeo se puede procesar; si no, por qué (sin dar su título: el registro es público)."""
+    if not v:
+        return "no existe o no se puede leer"
+    if v["canal"] != conf["canal_id"]:
+        return "no es de Cacharrear con Juan"
+    if v["privacidad"] != "public":
+        return "no es público"
+    if v["emision"] != "none":
+        return "es un estreno o un directo que aún no ha terminado"
+    if v["segundos"] < conf.get("min_segundos", 181):
+        return "es un Short"
+    if v["directo"]:
+        return "es un directo"
+    if v["segundos"] > conf.get("max_segundos", 2700) and not a_mano:
+        return f"dura más de {conf.get('max_segundos', 2700) // 60} min (pídelo a mano si lo quieres)"
+    return ""
+
+
+def id_de(texto):
+    """El id de un vídeo a partir de su enlace o del propio id."""
+    t = str(texto or "").strip()
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([A-Za-z0-9_-]{11})", t)
+    if m:
+        return m.group(1)
+    return t if re.fullmatch(r"[A-Za-z0-9_-]{11}", t) else ""

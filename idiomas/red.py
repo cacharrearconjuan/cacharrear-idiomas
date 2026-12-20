@@ -1,0 +1,87 @@
+"""Peticiones HTTP con la librería estándar (sin dependencias).
+
+`pedir()` devuelve siempre un `Resp`; nunca lanza excepciones de red (status 0 =
+no hubo respuesta). En las pruebas se sustituye `FALSO` por una función
+(url, cabeceras, datos, metodo) -> Resp.
+"""
+import re
+import gzip
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+FALSO = None          # pruebas: función(url, cabeceras, datos, metodo) -> Resp
+
+
+@dataclass
+class Resp:
+    status: int = 0
+    cuerpo: bytes = b""
+    url: str = ""
+    error: str = ""
+    cabeceras: dict = field(default_factory=dict)
+
+    @property
+    def texto(self):
+        return self.cuerpo.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.cuerpo.decode("utf-8", "replace"))
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    def cabecera(self, nombre):
+        nombre = nombre.lower()
+        for k, v in self.cabeceras.items():
+            if k.lower() == nombre:
+                return v
+        return ""
+
+
+def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None):
+    """`datos`: dict (se manda como JSON) o bytes. `form`: dict para x-www-form-urlencoded."""
+    c = {"User-Agent": UA, "Accept-Encoding": "gzip"}
+    if cabeceras:
+        c.update(cabeceras)
+    cuerpo = None
+    if form is not None:
+        cuerpo = urllib.parse.urlencode(form).encode()
+        c.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    elif datos is not None:
+        cuerpo = datos if isinstance(datos, (bytes, bytearray)) else json.dumps(datos).encode()
+        c.setdefault("Content-Type", "application/json")
+    if FALSO is not None:
+        return FALSO(url, c, cuerpo, metodo or ("POST" if cuerpo is not None else "GET"))
+    try:
+        req = urllib.request.Request(url, data=cuerpo, headers=c, method=metodo)
+        with urllib.request.urlopen(req, timeout=timeout) as f:
+            b = f.read()
+            if b and f.headers.get("Content-Encoding") == "gzip":   # (un 204 llega vacío)
+                b = gzip.decompress(b)
+            return Resp(f.status, b, f.geturl(), cabeceras=dict(f.headers))
+    except urllib.error.HTTPError as e:
+        b = b""
+        try:
+            b = e.read()
+            if b and e.headers.get("Content-Encoding") == "gzip":
+                b = gzip.decompress(b)
+        except Exception:
+            pass
+        return Resp(e.code, b, url, f"HTTP {e.code}", dict(e.headers or {}))
+    except urllib.error.URLError as e:          # no llegó a conectar
+        return Resp(0, b"", url, f"URLError: {type(e.reason).__name__}")
+    except Exception as e:  # tiempo agotado leyendo, conexión cortada, URL mal formada...
+        return Resp(0, b"", url, f"{type(e).__name__}")
+
+
+def sin_urls(texto):
+    """Quita de un mensaje de error las direcciones enteras (las de googlevideo llevan la IP de casa y
+    firmas): deja solo el nombre del servidor. Para Telegram, el estado y los registros públicos."""
+    t = re.sub(r"https?://([^/\s)\]]+)[^\s)\]]*", r"\1/…", str(texto))
+    return re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "x.x.x.x", t)

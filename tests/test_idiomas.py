@@ -1,0 +1,458 @@
+"""Pruebas sin red (la red se simula). Las de ffmpeg y rsvg-convert son de verdad si están instalados."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from idiomas import doblar, entregar, fuente, ia, portada, principal, red, traducir, youtube  # noqa: E402
+
+CONF = principal.cargar_conf()
+HAY_FFMPEG = bool(shutil.which("ffmpeg"))
+HAY_RSVG = bool(shutil.which("rsvg-convert"))
+
+
+def resp(status=200, cuerpo=b"", cabeceras=None):
+    if not isinstance(cuerpo, (bytes, bytearray)):
+        cuerpo = json.dumps(cuerpo).encode()
+    return red.Resp(status, cuerpo, "", "" if 200 <= status < 300 else f"HTTP {status}", cabeceras or {})
+
+
+def gemini(contenido):
+    return resp(200, {"choices": [{"message": {"content": json.dumps(contenido, ensure_ascii=False)}}]})
+
+
+class ConRed(unittest.TestCase):
+    def setUp(self):
+        self.rutas, self.pedidos = {}, []
+
+        def falso(url, cab, datos, metodo):
+            self.pedidos.append((url, datos))
+            for patron, r in self.rutas.items():
+                if patron in url:
+                    return r(url, cab, datos, metodo) if callable(r) else r
+            return resp(0)
+        red.FALSO = falso
+        ia.reiniciar()
+        self.sleep = mock.patch("time.sleep", lambda s: None)
+        self.sleep.start()
+        self.env = mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.prueba"})
+        self.env.start()
+
+    def tearDown(self):
+        red.FALSO = None
+        self.sleep.stop()
+        self.env.stop()
+
+
+def video(**kw):
+    v = {"id": "abcdefghijk", "titulo": "Truco PS5", "descripcion": "", "canal": CONF["canal_id"],
+         "privacidad": "public", "emision": "none", "segundos": 600, "directo": False, "publicado": "2026-12-20T10:00:00Z"}
+    v.update(kw)
+    return v
+
+
+class TestFiltros(unittest.TestCase):
+    def test_solo_videos_publicos_largos_del_canal(self):
+        self.assertEqual(youtube.motivo_no_vale(video(), CONF), "")
+        self.assertIn("público", youtube.motivo_no_vale(video(privacidad="unlisted"), CONF))
+        self.assertIn("Cacharrear", youtube.motivo_no_vale(video(canal="UCotro"), CONF))
+        self.assertIn("Short", youtube.motivo_no_vale(video(segundos=58), CONF))
+        self.assertIn("directo", youtube.motivo_no_vale(video(segundos=3 * 3600, directo=True), CONF))
+        self.assertIn("estreno", youtube.motivo_no_vale(video(emision="upcoming"), CONF))
+        self.assertIn("a mano", youtube.motivo_no_vale(video(segundos=3000), CONF))
+        self.assertEqual(youtube.motivo_no_vale(video(segundos=3000), CONF, a_mano=True), "")
+
+    def test_id_de_un_enlace(self):
+        for t in ("https://youtu.be/v583zxT0Kfs", "https://www.youtube.com/watch?v=v583zxT0Kfs&t=3", "v583zxT0Kfs"):
+            self.assertEqual(youtube.id_de(t), "v583zxT0Kfs")
+        self.assertEqual(youtube.id_de("hola; rm -rf /"), "")
+
+
+class TestFrasesYSrt(unittest.TestCase):
+    def test_agrupar_en_frases_naturales(self):
+        segs = [(0.0, 1.5, "Hola a todos,"), (1.6, 3.0, "hoy vamos a ver"), (3.1, 4.0, "el exploit."),
+                (4.1, 5.0, "Lo primero"), (6.5, 8.0, "es la consola"), (8.1, 20.0, "y una frase muy larga")]
+        fs = fuente.agrupar(segs)
+        self.assertEqual([f["texto"] for f in fs], ["Hola a todos, hoy vamos a ver el exploit.", "Lo primero",
+                                                   "es la consola", "y una frase muy larga"])
+        self.assertEqual([f["id"] for f in fs], [1, 2, 3, 4])
+
+    def test_srt_valido(self):
+        fs = [{"id": 1, "ini": 0.0, "fin": 2.5, "texto": "a"}, {"id": 2, "ini": 2.0, "fin": 3999.9996, "texto": "b"}]
+        s = traducir.srt(fs, ["Bonjour", ""])
+        # (la que no tiene traducción va en español)
+        self.assertEqual(s, "1\n00:00:00,000 --> 00:00:01,990\nBonjour\n\n2\n00:00:02,000 --> 01:06:40,000\nb\n")
+        pegadas = [{"id": 1, "ini": 0.0, "fin": 0.1, "texto": "a"}, {"id": 2, "ini": 0.15, "fin": 1.0, "texto": "b"}]
+        self.assertIn("00:00:00,000 --> 00:00:00,140", traducir.srt(pegadas, ["x", "y"]))   # nunca se pisan
+        self.assertEqual(traducir._t(1.9996), "00:00:02,000")
+        self.assertEqual(traducir._t(3723.5), "01:02:03,500")
+
+    def test_la_pista_de_whisper_no_cuela(self):
+        p = fuente.pista_whisper(CONF["glosario_no_traducir"])
+        self.assertTrue(fuente._es_la_pista("PS5, PS4, FPKG, PKG.", p))
+        self.assertFalse(fuente._es_la_pista("Instala el PKG desde el menú", p))
+
+
+class TestGemini(ConRed):
+    def test_429_del_minuto_espera_y_del_dia_salta(self):
+        esperas, llamadas = [], []
+
+        def g(url, cab, datos, metodo):
+            m = json.loads(datos)["model"]
+            llamadas.append(m)
+            if m == "gemini-3.5-flash-lite":
+                return resp(429, {"error": {"message": "GenerateRequestsPerDayPerProjectPerModel"}})
+            if m == "gemini-3.1-flash-lite" and llamadas.count(m) == 1:
+                return resp(429, {"error": "minuto"}, {"Retry-After": "33"})
+            return gemini({"ok": 1})
+        self.rutas["generativelanguage"] = g
+        with mock.patch("time.sleep", esperas.append):
+            self.assertEqual(ia.pedir(CONF, "s", "c"), {"ok": 1})
+        self.assertEqual(llamadas, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"])
+        self.assertIn(33.0, esperas)
+        self.assertIn("gemini-3.5-flash-lite", ia.ESTADO["agotados"])
+
+    def test_503_pasa_al_siguiente_y_clave_mal_para(self):
+        self.rutas["generativelanguage"] = lambda u, c, d, m: (resp(503) if "3.5" in json.loads(d)["model"]
+                                                              else gemini({"ok": 2}))
+        self.assertEqual(ia.pedir(CONF, "s", "c"), {"ok": 2})
+        ia.reiniciar()
+        self.rutas["generativelanguage"] = resp(401)
+        with self.assertRaises(ia.FalloIA):
+            ia.pedir(CONF, "s", "c")
+        self.assertEqual(len(self.pedidos), 3)                   # (2 de antes + 1: no prueba los demás)
+
+    def test_metadatos_con_enlaces_y_capitulos(self):
+        desc = "Descarga: https://github.com/x/y\n00:00 Intro\n01:30 Instalar\n#PS5"
+        llamadas = []
+
+        def g(u, c, d, m):
+            texto = json.loads(d)["messages"][1]["content"]
+            llamadas.append(texto)
+            idioma = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
+            if len(llamadas) == 1:
+                return gemini({"titulo": "T", "descripcion": "sin enlaces"})
+            if idioma == "zh-CN":                               # el enlace con su punto chino pegado vale
+                return gemini({"titulo": "标题", "descripcion": "下载：https://github.com/x/y。\n00:00 简介\n01:30 安装"})
+            if idioma == "hi":                                  # más de 5000 bytes: no vale (cada letra, 3 bytes)
+                return gemini({"titulo": "शीर्षक", "descripcion": "https://github.com/x/y 00:00 01:30 " + "क" * 1700})
+            return gemini({"titulo": f"Titre {idioma}", "descripcion": "Download: https://github.com/x/y\n00:00 Intro\n"
+                                                                     "01:30 Install\n#PS5"})
+        self.rutas["generativelanguage"] = g
+        out = traducir.metadatos(CONF, "Truco PS5", desc, list(CONF["idiomas"]), lambda *_: None)
+        self.assertEqual(out["en"]["titulo"], "Titre en")
+        self.assertEqual(out["zh-CN"]["titulo"], "标题")
+        self.assertNotIn("hi", out)                             # ese idioma se queda fuera; los demás siguen
+        self.assertEqual(traducir._urls("(https://t.me/x) y https://a.b/c."), {"https://t.me/x", "https://a.b/c"})
+
+    def test_frases_por_tandas(self):
+        fs = [{"id": k, "ini": k * 3.0, "fin": k * 3.0 + 2.5, "texto": f"frase {k}"} for k in range(1, 91)]
+        tandas = []
+
+        def g(url, cab, datos, metodo):
+            texto = json.loads(datos)["messages"][1]["content"]
+            ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+            tandas.append(len(ids))
+            return gemini({"frases": [{"id": i, "texto": f"phrase {i}"} for i in ids if i != 50]})
+        self.rutas["generativelanguage"] = g
+        out = traducir.frases(CONF, fs, "fr", lambda *_: None)
+        self.assertEqual(tandas, [40, 40, 10])
+        self.assertEqual(out[0], "phrase 1")
+        self.assertIsNone(out[49])                              # la que faltó: None (el .srt la pone en español)
+
+
+class TestFuente(unittest.TestCase):
+    def test_sin_proxy_falla_cerrado(self):
+        with mock.patch.dict(os.environ, {"YT_PROXY": ""}), mock.patch("shutil.which", lambda x: "/bin/yt-dlp"):
+            with self.assertRaises(fuente.FalloFuente):
+                fuente.bajar_audio("abcdefghijk", tempfile.mkdtemp())
+
+
+@unittest.skipUnless(HAY_FFMPEG, "sin ffmpeg")
+class TestDoblaje(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+        def tts(texto, voz, ruta):                          # una «voz» de 0,25 s por palabra
+            dur = 0.25 * len(texto.split())
+            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                            f"anullsrc=r=24000:cl=mono:d=0.3", "-f", "lavfi", "-i",
+                            f"sine=frequency=300:sample_rate=24000:duration={dur}", "-filter_complex",
+                            "[0][1]concat=n=2:v=0:a=1", ruta], check=True)
+        doblar.TTS = tts
+
+    def tearDown(self):
+        doblar.TTS = None
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_fondo_solo_en_pausas_largas(self):
+        fs = [{"ini": 0.5, "fin": 2.0}, {"ini": 2.3, "fin": 4.0}, {"ini": 7.0, "fin": 9.0}]
+        g = doblar.envolvente_fondo(fs, 10 * 1000, 1000)
+        self.assertEqual(g[1000], 0.0)                          # habla Juan
+        self.assertEqual(g[2150], 0.0)                          # pausa corta (0,3 s): nada
+        self.assertAlmostEqual(float(g[5500]), 0.85)             # pausa de 3 s: el sonido original
+        self.assertLess(float(g[4001]), 0.1)                     # con rampa
+
+    def test_doblaje_real_coloca_acelera_y_exporta(self):
+        orig = os.path.join(self.d, "orig.wav")
+        doblar.escribir_wav(orig, 0.3 * np.sin(np.arange(24000 * 12) * 2 * np.pi * 1000 / 24000), 24000)
+        fs = [{"id": 1, "ini": 1.0, "fin": 3.0}, {"id": 2, "ini": 3.5, "fin": 5.0}, {"id": 3, "ini": 5.5, "fin": 7.0}]
+        textos = ["una dos tres cuatro", "una frase demasiado larga para caber en su hueco de verdad", "fin"]
+        logs = []
+        salida = os.path.join(self.d, "audio_fr.m4a")
+        doblar.doblar(fs, textos, "fr-FR-HenriNeural", orig, os.path.join(self.d, "voz"), CONF["audio"], salida,
+                      logs.append)
+        p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=sample_rate,codec_name",
+                            "-of", "json", salida], capture_output=True, text=True)
+        info = json.loads(p.stdout)
+        self.assertAlmostEqual(float(info["format"]["duration"]), 12.0, delta=0.15)
+        self.assertEqual((info["streams"][0]["codec_name"], info["streams"][0]["sample_rate"]), ("aac", "48000"))
+        self.assertIn("1 aceleradas", logs[-1])
+        self.assertNotIn("retraso máximo 0.0", logs[-1])       # la 3.ª espera a que acabe la 2.ª
+        # Mezcla: el tono de 1 kHz del original (la «voz» en español) no suena donde habla el doblaje
+        original, tasa = doblar.leer_wav(orig)
+        clips = doblar.sintetizar(textos, "x", os.path.join(self.d, "v2"))
+        mezcla = doblar.mezclar(fs, clips, original, tasa, CONF["audio"])
+        trozo = mezcla[int(1.4 * tasa):int(1.9 * tasa)]
+        espectro = np.abs(np.fft.rfft(trozo))
+        f = np.fft.rfftfreq(len(trozo), 1 / tasa)
+        self.assertGreater(espectro[np.argmin(abs(f - 300))], 50 * espectro[np.argmin(abs(f - 1000))])
+        pausa = mezcla[int(9.5 * tasa):int(11.5 * tasa)]       # pausa larga al final: suena el original
+        self.assertGreater(np.abs(pausa).max(), 0.2)
+
+    def test_si_falla_la_voz_en_muchas_frases_avisa(self):
+        doblar.TTS = lambda t, v, r: (_ for _ in ()).throw(RuntimeError("sin red"))
+        with self.assertRaises(doblar.FalloDoblaje):
+            doblar.sintetizar(["a"] * 10, "x", self.d, registro=lambda *_: None)
+
+
+@unittest.skipUnless(HAY_RSVG and HAY_FFMPEG, "sin rsvg-convert")
+class TestPortadas(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        img = np.zeros((720, 1280, 3), np.uint8)
+        img[:] = (40, 90, 160)
+        import cv2
+        cv2.putText(img, "INSTALA YA", (300, 200), cv2.FONT_HERSHEY_SIMPLEX, 4, (0, 255, 255), 12)
+        self.base = os.path.join(self.d, "base.jpg")
+        cv2.imwrite(self.base, img)
+        self.bloques = [{"caja": (280, 90, 1000, 230), "texto_es": "INSTALA YA", "color": "#FFFF00", "borde": "#000000",
+                         "mayusculas": True, "traducciones": {"fr": "Installe-le", "zh-CN": "立即安装", "ar": "ثبّته الآن",
+                                                             "hi": "अभी इंस्टॉल करें", "en": "Install now",
+                                                             "pt-BR": "Instale já"}}]
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _hay_fuente(self, f):
+        p = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True)
+        return f in p.stdout
+
+    def test_borrar_y_pintar_en_varios_idiomas(self):
+        import cv2
+        limpia = portada.borrar(self.base, self.bloques, os.path.join(self.d, "limpia.jpg"))
+        a = cv2.imread(limpia)
+        self.assertLess(np.abs(a[150, 640].astype(int) - [40, 90, 160]).max(), 60)   # sin las letras amarillas
+        idiomas = ["fr", "en"] + [c for c in ("zh-CN", "ar", "hi") if self._hay_fuente(portada.FUENTES[c])]
+        for c in idiomas:
+            sal = portada.pintar(limpia, self.bloques, c, c == "ar", os.path.join(self.d, f"portada_{c}.jpg"))
+            img = cv2.imread(sal)
+            self.assertEqual(img.shape[:2], (720, 1280))
+            self.assertLess(os.path.getsize(sal), 2_000_000)
+            caja = img[90:230, 280:1000].astype(int)
+            amarillo = ((caja[..., 2] > 180) & (caja[..., 1] > 180) & (caja[..., 0] < 100)).mean()
+            self.assertGreater(amarillo, 0.03, c)               # el texto traducido está en su caja
+            fuera = img[300:700, 0:1280].astype(int)
+            self.assertLess(((fuera[..., 2] > 180) & (fuera[..., 1] > 180) & (fuera[..., 0] < 100)).mean(), 0.001)
+
+    def test_mayusculas_y_dos_lineas(self):
+        lineas, tam, _, ys = portada.colocar("Instale isto agora mesmo", "pt-BR", (100, 100, 400, 400))
+        self.assertEqual(len(lineas), 2)
+        self.assertLess(ys[0], ys[1])
+        uno, tam1, _, _ = portada.colocar("OK", "en", (100, 100, 400, 160))
+        self.assertEqual(uno, ["OK"])
+
+    def test_normalizar_4_3(self):
+        import cv2
+        ruta = os.path.join(self.d, "sd.jpg")
+        cv2.imwrite(ruta, np.full((480, 640, 3), 128, np.uint8))
+        out = cv2.imread(portada.normalizar(ruta, os.path.join(self.d, "n.jpg")))
+        self.assertEqual(out.shape[:2], (720, 1280))
+
+
+class TestMirar(ConRed):
+    def _yt(self, items):
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        self.rutas["channels?"] = resp(200, {"items": [{"id": CONF["canal_id"], "contentDetails": {
+            "relatedPlaylists": {"uploads": "UU1"}}}]})
+        self.rutas["playlistItems"] = resp(200, {"items": [{"snippet": {"resourceId": {"videoId": x["id"]}}}
+                                                           for x in items]})
+        self.rutas["/videos?"] = resp(200, {"items": items})
+
+    def _item(self, vid, priv="public", dur="PT10M", emision="none"):
+        return {"id": vid, "snippet": {"title": "T " + vid, "channelId": CONF["canal_id"], "liveBroadcastContent": emision,
+                                       "publishedAt": "2026-12-20T10:00:00Z"},
+                "status": {"privacyStatus": priv}, "contentDetails": {"duration": dur}}
+
+    def test_primera_vez_apunta_y_luego_coge_los_nuevos(self):
+        ruta = os.path.join(tempfile.mkdtemp(), "estado.json")
+        env = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c"}
+        with mock.patch.dict(os.environ, env):
+            self._yt([self._item("viejo000001")])
+            self.assertEqual(principal.mirar(CONF, ruta, lambda *_: None), "")
+            self._yt([self._item("nuevo000001"), self._item("privado0001", priv="private"),
+                      self._item("short000001", dur="PT45S"), self._item("viejo000001")])
+            self.assertEqual(principal.mirar(CONF, ruta, lambda *_: None), "nuevo000001")
+        e = principal.cargar(ruta)
+        self.assertNotIn("privado0001", e["vistos"])           # cuando sea público, se verá
+        self.assertIn("short000001", e["vistos"])
+        self.assertNotIn("short000001", e["videos"])
+        self.assertNotIn("T privado0001", json.dumps(e))       # nada de vídeos privados en el estado público
+
+
+class TestPaqueteEntero(ConRed):
+    """Todo el procesado con la red, la voz y yt-dlp simulados."""
+
+    @unittest.skipUnless(HAY_FFMPEG and HAY_RSVG, "sin ffmpeg o rsvg-convert")
+    def test_procesar_deja_el_zip_y_avisa(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        audio = os.path.join(d, "fuente.wav")
+        doblar.escribir_wav(audio, 0.2 * np.sin(np.arange(24000 * 20) * 2 * np.pi * 500 / 24000), 24000)
+        import cv2
+        mini = np.full((720, 1280, 3), 90, np.uint8)
+        ok_, buf = cv2.imencode(".jpg", mini)
+        item = {"id": "abcdefghijk", "snippet": {"title": "Truco PS5", "description": "https://x.y/z", "channelId":
+                CONF["canal_id"], "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z"},
+                "status": {"privacyStatus": "public"}, "contentDetails": {"duration": "PT10M"}}
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        self.rutas["/videos?"] = resp(200, {"items": [item]})
+        self.rutas["i.ytimg.com"] = resp(200, buf.tobytes() + b"0" * 6000)
+        enviados = []
+        self.rutas["api.telegram.org"] = lambda u, c, dat, m: enviados.append(u.rsplit("/", 1)[-1]) or resp(200, {"ok": True})
+
+        def g(url, cab, datos, metodo):
+            m = json.loads(datos)
+            texto = m["messages"][1]["content"]
+            if isinstance(texto, list):
+                return gemini({"bloques": [{"caja": [100, 100, 300, 900], "texto_es": "HOLA", "color_texto": "#FFFFFF",
+                                            "color_borde": "#000000", "mayusculas": True,
+                                            "traducciones": {c: "HELLO" for c in CONF["idiomas"]}}]})
+            if "<titulo>" in texto:
+                return gemini({"idiomas": {c: {"titulo": "Title " + c, "descripcion": "https://x.y/z"}
+                                           for c in CONF["idiomas"]}})
+            ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+            return gemini({"frases": [{"id": i, "texto": "one two three"} for i in ids]})
+        self.rutas["generativelanguage"] = g
+
+        def tts(texto, voz, r):
+            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                            "sine=frequency=300:sample_rate=24000:duration=0.8", r], check=True)
+        doblar.TTS = tts
+        segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
+        env = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c",
+               "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1"}
+        try:
+            with mock.patch.dict(os.environ, env), mock.patch.object(fuente, "bajar_audio", lambda i, c: audio), \
+                    mock.patch.object(fuente, "transcribir", lambda *a, **k: segs):
+                ok = principal.procesar(CONF, ruta, "abcdefghijk", os.path.join(d, "trabajo"), registro=lambda *_: None)
+        finally:
+            doblar.TTS = None
+        self.assertTrue(ok)
+        z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
+        nombres = set(z.namelist())
+        self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json", "prompts_portadas.txt",
+                         "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
+        self.assertEqual({x for x in nombres if x.endswith(".srt")}, {f"subtitulos_{c}.srt" for c in CONF["idiomas"]})
+        self.assertNotIn("audio_en.m4a", nombres)               # inglés ya lo dobla YouTube
+        self.assertTrue({x for x in nombres if x.startswith("portada_")})
+        self.assertEqual(enviados[0], "sendMessage")
+        self.assertIn("sendDocument", enviados)
+        self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
+        self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["estado"], "hecho")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+class TestRevision(ConRed):
+    """Lo que vio la revisión independiente antes de crear el repo."""
+
+    def test_retry_delay_del_cuerpo_y_espera_si_todos_llenos(self):
+        esperas, n = [], [0]
+
+        def g(url, cab, datos, metodo):
+            n[0] += 1
+            if n[0] == 1:
+                return resp(429, {"error": {"details": [{"retryDelay": "37s"}]}})
+            return gemini({"ok": 1})
+        self.rutas["generativelanguage"] = g
+        with mock.patch("time.sleep", esperas.append):
+            ia.pedir(CONF, "s", "c")
+            self.assertIn(37.0, esperas)
+            ia.reiniciar()
+            ahora_ = __import__("time").time()
+            for m in CONF["ia"]["modelos_texto"]:
+                ia.ESTADO["enfria"][m] = ahora_ + 30
+            esperas.clear()
+            self.assertEqual(ia.pedir(CONF, "s", "c"), {"ok": 1})   # espera al primero en vez de rendirse
+        self.assertTrue(any(25 < x <= 31 for x in esperas))
+
+    def test_procesando_colgado_vuelve_a_tocar(self):
+        momento = principal.fecha("2026-12-20T12:00:00Z")
+        e = {"videos": {"a": {"estado": "procesando", "actualizado": "2026-12-20T07:00:00Z", "intentos": 1,
+                              "publicado": "x"},
+                        "b": {"estado": "procesando", "actualizado": "2026-12-20T11:00:00Z", "intentos": 1}}}
+        self.assertEqual(principal.siguiente(e, CONF, momento), "a")
+
+    def test_toca_lee_el_evento_y_no_deja_pasar_un_oculto(self):
+        from idiomas import __main__ as cli
+        d = tempfile.mkdtemp()
+        evento, salida = os.path.join(d, "ev.json"), os.path.join(d, "out")
+        with open(evento, "w") as f:
+            json.dump({"inputs": {"modo": "procesar", "video": "https://youtu.be/oculto00001"}}, f)
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": "oculto00001", "snippet": {
+            "title": "secreto", "channelId": CONF["canal_id"], "liveBroadcastContent": "none"},
+            "status": {"privacyStatus": "unlisted"}, "contentDetails": {"duration": "PT10M"}}]})
+        mensajes = []
+        env = {"GITHUB_EVENT_PATH": evento, "GITHUB_OUTPUT": salida, "YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b",
+               "YT_REFRESH_TOKEN_PRINCIPAL": "c"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), \
+                mock.patch.object(entregar, "mandar", mensajes.append):
+            cli.main()
+        self.assertEqual(open(salida).read(), "video=\na_mano=\n")      # nada para los pasos siguientes
+        self.assertIn("no es público", mensajes[0])
+        shutil.rmtree(d, ignore_errors=True)
+
+    @unittest.skipUnless(HAY_RSVG, "sin rsvg-convert")
+    def test_dos_lineas_caben_en_su_caja(self):
+        import cv2
+        caja = (100, 100, 700, 260)
+        lineas, tam, x, ys = portada.colocar("Instale agora mesmo no seu console", "pt-BR", caja)
+        d = tempfile.mkdtemp()
+        base = os.path.join(d, "b.jpg")
+        cv2.imwrite(base, np.zeros((720, 1280, 3), np.uint8))
+        b = [{"caja": caja, "texto_es": "x", "color": "#FFFFFF", "borde": "#000000", "mayusculas": False,
+              "traducciones": {"pt-BR": "Instale agora mesmo no seu console"}}]
+        img = cv2.imread(portada.pintar(base, b, "pt-BR", False, os.path.join(d, "p.jpg")))
+        filas = np.nonzero((img.max(axis=2) > 120).any(axis=1))[0]
+        self.assertGreaterEqual(filas.min(), caja[1] - 8)
+        self.assertLessEqual(filas.max(), caja[3] + 8)
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_chino_se_parte_por_caracteres(self):
+        ops = list(portada._opciones("PS5 越狱教程完整版本", "zh-CN"))
+        self.assertEqual(len(ops), 2)
+        self.assertGreater(min(len(x) for x in ops[1]), 3)       # no «PS5» / todo lo demás
+
+
+if __name__ == "__main__":
+    unittest.main()

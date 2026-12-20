@@ -1,0 +1,163 @@
+name: idiomas
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Qué hacer"
+        type: choice
+        options: [mirar, procesar, diagnostico]
+        default: mirar
+      video:
+        description: "Procesar: enlace o id del vídeo de Cacharrear con Juan"
+        required: false
+        default: ""
+      idiomas:
+        description: "Procesar: solo estos idiomas (p. ej. fr,zh-CN,hi); vacío = todos los de config.json"
+        required: false
+        default: ""
+      portada_limpia:
+        description: "Procesar: enlace a la miniatura SIN texto (opcional; queda mucho mejor)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "23 */3 * * *"   # cada 3 h mira si hay un vídeo largo nuevo
+
+permissions:
+  contents: read
+
+jobs:
+  ronda:
+    if: github.event_name == 'schedule' || inputs.modo == 'mirar' || inputs.modo == 'procesar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    # Las rondas automáticas y los pedidos a mano, cada uno en su cola: si no, GitHub deja uno solo esperando y
+    # un pedido a mano podía cancelarse sin aviso al entrar la ronda de las 3 h. Al guardar, el estado se mezcla
+    concurrency:
+      group: idiomas-${{ github.event_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write                     # solo para guardar la rama «estado»
+    env:
+      PYTHONUNBUFFERED: "1"
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
+      TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: Traer el estado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash herramientas/estado.sh traer
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Librerías de Python
+        timeout-minutes: 10
+        run: python -m pip install -q -r requirements.txt
+      # Lo escrito a mano (vídeo, idiomas, portada limpia) lo lee Python del evento, no del env: Actions enseña el
+      # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal
+      - name: Qué vídeo toca
+        id: toca
+        run: python -m idiomas toca --estado _estado/estado.json
+      - name: Instalar ffmpeg, rsvg-convert y las fuentes Noto
+        if: steps.toca.outputs.video != ''
+        timeout-minutes: 20
+        run: bash herramientas/instalar.sh
+      - name: Proxy solo-YouTube de casa (Tailscale)
+        id: tsproxy
+        if: steps.toca.outputs.video != ''
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade  # v3.3.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:github
+      - name: Dirección del proxy y prueba de que responde
+        if: steps.tsproxy.outcome == 'success'
+        run: |
+          IP=$(tailscale ip -4 omv-yt-proxy 2>/dev/null | head -1)
+          if [ -z "$IP" ]; then echo "sin proxy (no aparece en la tailnet)"; exit 0; fi
+          echo "::add-mask::$IP"
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' -x "http://$IP:8888" --max-time 20 https://www.youtube.com/generate_204)" = "204" ]; then
+            echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; echo "proxy listo"
+          else
+            echo "el proxy no responde"
+          fi
+      - name: Doblaje, subtítulos, títulos y portadas
+        if: steps.toca.outputs.video != ''
+        timeout-minutes: 140
+        env:
+          VIDEO: ${{ steps.toca.outputs.video }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          A_MANO: ${{ steps.toca.outputs.a_mano }}
+        run: |
+          extra=""
+          if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
+          python -m idiomas procesar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
+      - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
+        if: always() && steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: idiomas-${{ steps.toca.outputs.video }}
+          path: trabajo/salida/${{ steps.toca.outputs.video }}/
+          retention-days: 7
+      - name: Guardar el estado
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash herramientas/estado.sh guardar
+      - name: Salir de la tailnet
+        if: always() && steps.tsproxy.outcome == 'success'
+        run: sudo tailscale logout || true
+
+  diagnostico:
+    if: github.event_name == 'workflow_dispatch' && inputs.modo == 'diagnostico'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: idiomas-diagnostico
+      cancel-in-progress: false
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar
+        timeout-minutes: 20
+        run: bash herramientas/instalar.sh
+      - name: Proxy solo-YouTube de casa (Tailscale)
+        id: tsproxy
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade  # v3.3.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:github
+      - name: Dirección del proxy
+        if: steps.tsproxy.outcome == 'success'
+        run: |
+          IP=$(tailscale ip -4 omv-yt-proxy 2>/dev/null | head -1)
+          if [ -n "$IP" ]; then echo "::add-mask::$IP"; echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; fi
+      - name: Diagnóstico
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m idiomas diagnostico
+      - name: Salir de la tailnet
+        if: always() && steps.tsproxy.outcome == 'success'
+        run: sudo tailscale logout || true
