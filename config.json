@@ -6,6 +6,7 @@
   "max_segundos_a_mano": 5400,
   "max_intentos": 4,
   "publicar_en_youtube": true,
+  "portadas": false,
   "glosario_no_traducir": [
     "Cacharrear con Juan", "PS5", "PS4", "FPKG", "PKG", "Jailbreak", "Exploit", "Payload", "DNS", "Fire TV",
     "Fire Stick", "Windows 11", "Windows", "AtlasOS", "Proxmox", "NAS", "Tailscale", "OMV", "APK", "HDMI",

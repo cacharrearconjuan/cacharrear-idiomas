@@ -282,6 +282,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
         return None
     idiomas = [c for c in (idiomas or todos)] or todos
+    if not conf.get("portadas", True):              # sin portadas, los «solo portada» no tienen nada que hacer
+        idiomas = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") == "completo"]
     carpeta = os.path.join(trabajo, "tmp", yt_id)
     salida = os.path.join(trabajo, "salida", yt_id)
     shutil.rmtree(carpeta, ignore_errors=True)
@@ -349,13 +351,16 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
             avisos += [f"{conf['idiomas'][c]['nombre']}: {a}" for a in av]
         except Exception as ex:  # noqa: BLE001 (un idioma sin voz no tumba los demás)
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin doblaje ({type(ex).__name__}: {red.sin_urls(ex)[:80]})")
-    try:
-        hechas, prompts_txt = portadas(conf, yt_id, idiomas, carpeta, salida, limpia_url, registro, avisos)
-        if not hechas:
-            avisos.append("La miniatura no tiene texto que traducir: no hacen falta portadas por idioma.")
-    except Exception as ex:  # noqa: BLE001 (sin portadas, el resto del paquete vale igual)
+    if not conf.get("portadas", True):              # (las miniaturas por idioma las hace Juan por su cuenta)
         hechas, prompts_txt = {}, ""
-        avisos.append(f"Sin portadas ({type(ex).__name__}: {red.sin_urls(ex)[:100]})")
+    else:
+        try:
+            hechas, prompts_txt = portadas(conf, yt_id, idiomas, carpeta, salida, limpia_url, registro, avisos)
+            if not hechas:
+                avisos.append("La miniatura no tiene texto que traducir: no hacen falta portadas por idioma.")
+        except Exception as ex:  # noqa: BLE001 (sin portadas, el resto del paquete vale igual)
+            hechas, prompts_txt = {}, ""
+            avisos.append(f"Sin portadas ({type(ex).__name__}: {red.sin_urls(ex)[:100]})")
     if completos and not textos:
         _fallo(yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
         return False

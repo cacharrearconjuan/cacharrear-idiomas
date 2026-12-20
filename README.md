@@ -8,8 +8,11 @@ descripción). Indonesio y ruso también los intenta: se le dejan a él. Por eso
 
 | Idioma | Título y descripción | Subtítulos | Audio doblado | Miniatura traducida |
 |---|---|---|---|---|
-| Francés, chino simplificado, hindi | ✅ se sube solo | ✅ se sube solo | 📨 Telegram, a mano | 📨 Telegram, a mano |
-| Inglés, portugués (Brasil), árabe | (YouTube) | (YouTube) | (YouTube) | 📨 Telegram, a mano |
+| Francés, chino simplificado, hindi | ✅ se sube solo | ✅ se sube solo | 📨 Telegram, a mano | — |
+| Inglés, portugués (Brasil), árabe | (YouTube) | (YouTube) | (YouTube) | — |
+
+Las miniaturas por idioma están apagadas (`"portadas": false`): Juan las saca por su cuenta. Con `true` vuelven
+(texto borrado con Gemini visión y repintado en cada idioma) y llegan en un ZIP a Telegram.
 
 El audio doblado y las miniaturas por idioma **no tienen API**: YouTube solo deja subirlos en Studio. Llegan a
 Telegram listos, con los pasos exactos (un ZIP pequeño con las miniaturas y cada audio aparte).

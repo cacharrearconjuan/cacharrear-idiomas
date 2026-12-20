@@ -417,6 +417,14 @@ class TestPaqueteEntero(ConRed):
 
     @unittest.skipUnless(HAY_FFMPEG and HAY_RSVG, "sin ffmpeg o rsvg-convert")
     def test_procesar_deja_el_zip_y_avisa(self):
+        with mock.patch.dict(CONF, {"portadas": True}):        # (con portadas: el paquete entero)
+            self._paquete(True)
+
+    def test_sin_portadas_solo_idiomas_completos_y_audios(self):
+        with mock.patch.dict(CONF, {"portadas": False}):
+            self._paquete(False)
+
+    def _paquete(self, con_portadas):
         d = tempfile.mkdtemp()
         ruta = os.path.join(d, "estado.json")
         audio = os.path.join(d, "fuente.wav")
@@ -494,11 +502,13 @@ class TestPaqueteEntero(ConRed):
         z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
         nombres = set(z.namelist())
         completos = {"fr", "zh-CN", "hi"}
-        self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json", "prompts_portadas.txt",
+        self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json"} | ({"prompts_portadas.txt"} if con_portadas
+                                                                                else set()) | {
                          "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
         self.assertEqual({x for x in nombres if x.endswith(".srt")}, {f"subtitulos_{c}.srt" for c in completos})
         self.assertNotIn("audio_en.m4a", nombres)               # inglés, portugués y árabe: YouTube ya los dobla
-        self.assertEqual({x for x in nombres if x.startswith("portada_")}, {f"portada_{c}.jpg" for c in CONF["idiomas"]})
+        self.assertEqual({x for x in nombres if x.startswith("portada_")},
+                         {f"portada_{c}.jpg" for c in CONF["idiomas"]} if con_portadas else set())
         meta = json.loads(z.read("titulos_y_descripciones.json"))
         self.assertEqual(set(meta), completos)                  # (en ya tenía título en YouTube)
         # Publicar: con la clave de edición
@@ -513,7 +523,10 @@ class TestPaqueteEntero(ConRed):
         self.assertEqual(set(puts[0]["localizations"]), {"en", "fr", "zh-Hans", "hi"})
         self.assertEqual(sorted(subidas), ["fr", "hi", "zh-Hans"])
         self.assertEqual(enviados[0], "sendMessage")
-        self.assertEqual(enviados.count("sendDocument"), 4)    # ZIP de miniaturas + 3 audios
+        self.assertEqual(enviados.count("sendDocument"), 4 if con_portadas else 3)   # (ZIP de miniaturas +) 3 audios
+        if not con_portadas:
+            self.assertNotIn("Miniatura", textos_tg[0])
+            self.assertNotIn("Inglés", textos_tg[0])
         self.assertIn("Ya subido solo a YouTube", textos_tg[0])
         self.assertIn("Te toca en Studio", textos_tg[0])
         self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
