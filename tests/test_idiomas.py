@@ -261,8 +261,38 @@ class TestDoblaje(unittest.TestCase):
         with mock.patch("time.sleep", lambda s: None):
             with self.assertRaises(doblar.FalloDoblaje) as cm:
                 doblar.sintetizar(["hola"] * 200, "x", self.d, simultaneas=1, registro=lambda *_: None)
-        self.assertIn("no responde", str(cm.exception))
         self.assertLess(len(llamadas), 3 * 20)                  # no 600 intentos
+
+    def test_corta_por_fallos_seguidos_aunque_alguna_saliera_bien(self):
+        llamadas, buenas = [], 3
+
+        def tts(t, v, r):
+            llamadas.append(t)
+            if len(llamadas) <= buenas:                         # las 3 primeras bien; luego bloquean la IP
+                with open(r, "wb") as f:
+                    f.write(b"x" * 500)
+                return
+            raise RuntimeError("403")
+        doblar.TTS = tts
+        with mock.patch("time.sleep", lambda s: None):
+            with self.assertRaises(doblar.FalloDoblaje):
+                doblar.sintetizar(["hola"] * 1000, "x", self.d, simultaneas=1, registro=lambda *_: None, corte=15)
+        self.assertLess(len(llamadas), buenas + 3 * 16)          # corta a las 15 seguidas, no a las 1000
+
+    def test_corta_al_pasar_del_cinco_por_ciento(self):
+        n = [0]
+
+        def tts(t, v, r):                                        # una de cada dos falla: nunca 15 seguidas
+            n[0] += 1
+            if n[0] % 6 < 3:
+                raise RuntimeError("x")
+            with open(r, "wb") as f:
+                f.write(b"x" * 500)
+        doblar.TTS = tts
+        with mock.patch("time.sleep", lambda s: None):
+            with self.assertRaises(doblar.FalloDoblaje):
+                doblar.sintetizar(["hola"] * 1000, "x", self.d, simultaneas=1, registro=lambda *_: None)
+        self.assertLess(n[0], 400)
 
     def test_doblaje_real_coloca_acelera_y_exporta(self):
         orig = os.path.join(self.d, "orig.wav")
@@ -583,3 +613,128 @@ class TestCorrecciones(unittest.TestCase):
     def test_tope_de_duracion_tambien_a_mano(self):
         self.assertIn("90 min", youtube.motivo_no_vale(video(segundos=6000), CONF, a_mano=True))
         self.assertFalse(youtube.motivo_no_vale(video(segundos=4000), CONF, a_mano=True))
+
+
+class TestAuditoria2(ConRed):
+    """Segunda auditoría de Gemini (sobre 0279697)."""
+
+    def test_guardar_ya_recarga_lo_del_otro_trabajo(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"vistos": ["a"], "videos": {}}, ruta)
+
+        def otro_trabajo(e, r):                                  # estado.sh mezcló lo que guardó otro trabajo
+            principal.guardar(e, r)
+            e2 = principal.cargar(r)
+            e2["vistos"].append("del_otro")
+            e2["videos"]["otro0000001"] = {"estado": "hecho"}
+            principal.guardar(e2, r)
+        v = video()
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        with mock.patch.object(principal, "_guardar_ya", otro_trabajo), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: (_ for _ in ()).throw(fuente.FalloFuente("x"))), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "http://p:1", "YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b",
+                                             "YT_REFRESH_TOKEN_PRINCIPAL": "c"}):
+            self.assertFalse(principal.procesar(CONF, ruta, v["id"], d, registro=lambda *_: None))
+        e = principal.cargar(ruta)
+        self.assertIn("del_otro", e["vistos"])                  # _fallo no lo pisa
+        self.assertIn("otro0000001", e["videos"])
+        self.assertEqual(e["videos"][v["id"]]["estado"], "esperando")
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_si_otro_trabajo_ya_lo_termino_no_lo_repite(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        v = video()
+
+        def otro(e, r):
+            e["videos"][v["id"]]["estado"] = "hecho"
+            principal.guardar(e, r)
+        with mock.patch.object(principal, "_guardar_ya", otro), mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+            self.assertIsNone(principal.procesar(CONF, ruta, v["id"], d, registro=lambda *_: None))
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_mezclar_une_idiomas_de_dos_trabajos(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "herramientas"))
+        import mezclar
+        base = {"videos": {"a": {"idiomas": [], "doblados": [], "publicado": {"titulos": [], "subtitulos": []}}}}
+        mio = {"videos": {"a": {"idiomas": ["fr"], "doblados": ["fr"], "publicado": {"titulos": ["fr"],
+                                                                                     "subtitulos": ["fr"]}}}}
+        suyo = {"videos": {"a": {"idiomas": ["hi"], "doblados": ["hi"], "publicado": {"titulos": ["hi"],
+                                                                                      "subtitulos": []}}}}
+        out = mezclar.mezclar(base, mio, suyo)["videos"]["a"]
+        self.assertEqual(sorted(out["idiomas"]), ["fr", "hi"])
+        self.assertEqual(sorted(out["doblados"]), ["fr", "hi"])
+        self.assertEqual(sorted(out["publicado"]["titulos"]), ["fr", "hi"])
+        self.assertEqual(out["publicado"]["subtitulos"], ["fr"])
+
+    def test_separacion_por_modelo(self):
+        self.assertEqual(ia.separacion(CONF, "gemini-3.5-flash-lite"), 5)
+        self.assertEqual(ia.separacion(CONF, "gemini-3.1-flash-lite"), 5)
+        self.assertEqual(ia.separacion(CONF, "gemini-3.8-flash"), 13)
+        self.assertEqual(ia.separacion(CONF, "gemini-helium"), 13)
+        esperas = []
+        reloj = [1000.0]
+
+        def dormir(x):
+            esperas.append(x)
+            reloj[0] += x
+        conf = json.loads(json.dumps(CONF))
+        conf["ia"]["modelos_texto"] = ["gemini-3.8-flash"]
+        self.rutas["generativelanguage"] = gemini({"ok": 1})
+        with mock.patch("time.sleep", dormir), mock.patch("time.time", lambda: reloj[0]):
+            ia.pedir(conf, "s", "c")
+            ia.pedir(conf, "s", "c")
+        self.assertTrue(any(12.5 < x <= 13 for x in esperas))
+
+    def test_bloque_raro_de_vision_prueba_el_siguiente_modelo(self):
+        llamadas = []
+
+        def g(url, cab, datos, metodo):
+            m = json.loads(datos)["model"]
+            llamadas.append(m)
+            if len(llamadas) == 1:
+                return gemini({"bloques": ["texto suelto"]})
+            return gemini({"bloques": []})
+        self.rutas["generativelanguage"] = g
+        import cv2
+        ruta = os.path.join(tempfile.mkdtemp(), "m.jpg")
+        cv2.imwrite(ruta, np.full((72, 128, 3), 90, np.uint8))
+        self.assertEqual(portada.detectar(CONF, ruta, ["fr"], lambda *_: None), [])
+        self.assertEqual(len(set(llamadas)), 2)
+
+    def test_url_segura_solo_puerto_443(self):
+        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("142.250.184.14", 443))]):
+            self.assertTrue(principal.url_segura("https://example.com/a.jpg"))
+            self.assertTrue(principal.url_segura("https://example.com:443/a.jpg"))
+            self.assertFalse(principal.url_segura("https://example.com:8443/a.jpg"))
+            self.assertFalse(principal.url_segura("https://example.com:99999/a.jpg"))
+
+    def test_sin_proxy_la_ronda_sale_en_verde_y_a_mano_en_rojo(self):
+        from idiomas import __main__ as cli
+        for a_mano, codigo in ((False, 0), (True, 1)):
+            argv = ["idiomas", "procesar", "--video", "abcdefghijk"] + (["--a-mano"] if a_mano else [])
+            with mock.patch.dict(os.environ, {"YT_PROXY": "", "GITHUB_EVENT_PATH": ""}), \
+                    mock.patch.object(sys, "argv", argv), mock.patch.object(entregar, "mandar", lambda *a: True):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main()
+            self.assertEqual(cm.exception.code, codigo, a_mano)
+
+    def test_localizaciones_solo_de_publicos_del_canal(self):
+        def item(canal, priv):
+            return resp(200, {"items": [{"id": "abcdefghijk", "snippet": {"channelId": canal, "defaultLanguage": "es-ES"},
+                                         "status": {"privacyStatus": priv},
+                                         "localizations": {"en": {"title": "T", "description": "D"},
+                                                           "pt-BR": {"title": "T2", "description": ""}}}]})
+        self.rutas["/videos?"] = item(CONF["canal_id"], "public")
+        info = youtube.localizaciones("t", "abcdefghijk", CONF)
+        self.assertEqual(info["default_language"], "es-ES")
+        self.assertEqual(sorted(info["localizations"]), ["en", "pt-BR"])
+        self.assertFalse(info["localizations"]["pt-BR"]["descripcion"])
+        self.assertNotIn("T2", json.dumps(info))                 # solo códigos y longitudes, no los textos
+        self.rutas["/videos?"] = item(CONF["canal_id"], "unlisted")
+        self.assertIsNone(youtube.localizaciones("t", "abcdefghijk", CONF))
+        self.rutas["/videos?"] = item("UCotro", "public")
+        self.assertIsNone(youtube.localizaciones("t", "abcdefghijk", CONF))

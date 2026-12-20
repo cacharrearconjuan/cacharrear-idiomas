@@ -9,7 +9,7 @@ on:
         options: [mirar, procesar, diagnostico]
         default: mirar
       video:
-        description: "Procesar: enlace o id del vídeo de Cacharrear con Juan"
+        description: "Procesar (o diagnóstico, opcional): enlace o id del vídeo de Cacharrear con Juan"
         required: false
         default: ""
       idiomas:

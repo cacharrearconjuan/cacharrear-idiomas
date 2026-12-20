@@ -60,7 +60,8 @@ Son los mismos que ya tiene directo-a-shorts; GitHub no deja copiarlos entre rep
 
 Actions → **idiomas** → *Run workflow*:
 
-- `diagnostico`: comprueba claves, proxy, Gemini, voces y fuentes.
+- `diagnostico`: comprueba claves, proxy, Gemini, voces (con una síntesis real) y fuentes, y lee en solo lectura
+  el idioma por defecto y las traducciones de título que ya tiene un vídeo (el de `video`, o el último largo público).
 - `procesar` con `video` = enlace o id: hace el paquete de ese vídeo (público y del canal). Opcional: `idiomas`
   (p. ej. `fr,hi`) y `portada_limpia` (enlace a la miniatura sin texto).
 - `mirar`: lo mismo que hace solo cada 3 h.

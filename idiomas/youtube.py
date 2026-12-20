@@ -1,6 +1,6 @@
 """YouTube, solo lectura (youtube.readonly), con la clave del canal principal (YT_REFRESH_TOKEN_PRINCIPAL).
 
-Este proyecto nunca sube ni edita nada en YouTube: deja el paquete listo para arrastrarlo en YouTube Studio.
+Este proyecto nunca sube ni edita nada en YouTube: deja el paquete listo para subirlo en YouTube Studio.
 """
 import os
 import re
@@ -66,6 +66,27 @@ def videos(acceso, ids):
             raise FalloYouTube(f"no se pudieron leer los vídeos ({r.error or r.status})")
         out += [_video(v) for v in r.json().get("items") or []]
     return out
+
+
+def localizaciones(acceso, yt_id, conf):
+    """Solo lectura (1 unidad): idioma por defecto y qué traducciones de título y descripción tiene el vídeo.
+    None si no existe, no es público o no es del canal (y entonces no se dice nada más de él)."""
+    r = red.pedir(f"{API}/videos?part=snippet,status,localizations&id={yt_id}",
+                  cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
+    if not r.ok:
+        raise FalloYouTube(f"no se pudo leer el vídeo ({r.error or r.status})")
+    items = r.json().get("items") or []
+    if not items:
+        return None
+    v = items[0]
+    sn, st = v.get("snippet") or {}, v.get("status") or {}
+    if sn.get("channelId") != conf["canal_id"] or st.get("privacyStatus") != "public":
+        return None
+    return {"default_language": sn.get("defaultLanguage") or "",
+            "default_audio_language": sn.get("defaultAudioLanguage") or "",
+            "localizations": {c: {"titulo": bool((d or {}).get("title")), "descripcion": bool((d or {}).get("description")),
+                                  "len_titulo": len((d or {}).get("title") or "")}
+                              for c, d in (v.get("localizations") or {}).items()}}
 
 
 def subidas(acceso, n=15):

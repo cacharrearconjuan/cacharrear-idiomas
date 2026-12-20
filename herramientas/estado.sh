@@ -55,7 +55,6 @@ guardar() {
   git config user.email "idiomas-bot@users.noreply.github.com"
   git add estado.json
   # Solo estado.json: nada de audios ni textos en esta rama pública.
-  git rm -r -q --cached --ignore-unmatch analisis >/dev/null
   if git rev-parse -q --verify HEAD >/dev/null; then
     git diff --cached --quiet && exit 0
   fi

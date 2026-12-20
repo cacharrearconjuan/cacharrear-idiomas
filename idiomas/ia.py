@@ -51,6 +51,13 @@ def extraer_json(texto):
     return None
 
 
+def separacion(conf, modelo):
+    """Segundos entre llamadas al mismo modelo: los Flash-Lite aguantan 15 por minuto (5 s); los Flash, 5 (13 s)."""
+    if "lite" in modelo:
+        return float(conf["ia"].get("separacion_s", 5))
+    return float(conf["ia"].get("separacion_flash_s", 13))
+
+
 def _espera_429(valor, separacion=0):
     try:
         pide = float(valor or 0)
@@ -97,7 +104,6 @@ def pedir(conf, sistema, contenido, validar=None, vision=False, max_tokens=8000,
     if ESTADO["clave_mal"]:
         raise FalloIA("Google rechazó la clave")
     modelos = conf["ia"]["modelos_vision" if vision else "modelos_texto"]
-    sep = float(conf["ia"].get("separacion_s", 5))
     mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": contenido}]
     motivos = []
     # Si todos están con el minuto lleno (y ninguno gastado del todo), se espera al primero que se libere en vez
@@ -114,6 +120,7 @@ def pedir(conf, sistema, contenido, validar=None, vision=False, max_tokens=8000,
     for m in modelos:
         if m in ESTADO["agotados"] or ESTADO["enfria"].get(m, 0) > time.time():
             continue
+        sep = separacion(conf, m)
         espera = sep - (time.time() - ESTADO["ultima"].get(m, 0))
         if espera > 0:
             time.sleep(espera)

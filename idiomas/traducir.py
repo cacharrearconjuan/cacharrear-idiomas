@@ -123,8 +123,8 @@ def frases(conf, lista, idioma, registro=print):
         tanda(lista[k:k + tam])
     if lista and not out:
         raise ia.FalloIA(f"no salió ninguna frase en {idioma}")
-    # Las que se quedaron sin traducir (como mucho 1 de cada 10): None. En el .srt van en español; en el doblaje no
-    # se leen con una voz extranjera: se oye a Juan
+    # Las que se quedaron sin traducir: None. En el .srt van en español; en el doblaje se quedan en silencio (ni voz
+    # extranjera leyendo español ni la voz de Juan por debajo)
     return [out.get(f["id"]) or None for f in lista]
 
 

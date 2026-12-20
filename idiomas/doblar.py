@@ -40,7 +40,8 @@ def sintetizar(textos, voz, carpeta, simultaneas=4, registro=print, corte=15):
     import time
     hacer = TTS or _edge
     os.makedirs(carpeta, exist_ok=True)
-    cuenta = {"bien": 0, "mal": 0, "parar": False}
+    cuenta = {"bien": 0, "mal": 0, "seguidos": 0, "parar": False}
+    tope = max(2, len(textos) // 20)                # con más fallos que esto el idioma ya no vale
     cerrojo = threading.Lock()
 
     def una(k):
@@ -56,22 +57,26 @@ def sintetizar(textos, voz, carpeta, simultaneas=4, registro=print, corte=15):
                 if os.path.exists(ruta) and os.path.getsize(ruta) > 200:
                     with cerrojo:
                         cuenta["bien"] += 1
+                        cuenta["seguidos"] = 0
                     return ruta
             except Exception as ex:  # noqa: BLE001 (servicio externo: cualquier fallo se reintenta)
                 if intento == 2:
                     registro(f"[voz] frase {k + 1}: {type(ex).__name__}")
-            time.sleep(2 * (intento + 1))
+            if intento < 2:
+                time.sleep(2 * (intento + 1))
         with cerrojo:
             cuenta["mal"] += 1
-            if cuenta["mal"] >= corte and not cuenta["bien"]:
+            cuenta["seguidos"] += 1
+            # Se para si fallan `corte` seguidas (p. ej. Microsoft bloquea la IP a mitad) o si ya son demasiadas
+            if cuenta["seguidos"] >= corte or cuenta["mal"] > tope:
                 cuenta["parar"] = True
         return None
     with ThreadPoolExecutor(max_workers=max(1, int(simultaneas))) as ex:
         rutas = list(ex.map(una, range(len(textos))))
-    if cuenta["parar"]:
-        raise FalloDoblaje(f"la voz no responde ({corte} frases seguidas sin ninguna bien)")
     fallan = sum(1 for t, r in zip(textos, rutas) if str(t or "").strip() and not r)
-    if fallan > max(2, len(textos) // 20):
+    if cuenta["parar"] and cuenta["mal"] <= tope:
+        raise FalloDoblaje(f"la voz no responde ({corte} frases seguidas fallan)")
+    if cuenta["parar"] or fallan > tope:
         raise FalloDoblaje(f"la voz falló en {fallan} de {len(textos)} frases")
     return rutas
 

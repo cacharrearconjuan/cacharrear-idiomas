@@ -6,7 +6,7 @@ pedido a mano, por ejemplo).
 
 base = lo que había al empezar; mio = lo que deja este trabajo; suyo = lo que hay ahora en la rama.
 Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave, «vistos» se
-junta (sin orden), «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
+junta (sin orden), igual que «idiomas», «doblados», «portadas», «titulos» y «subtitulos», «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
 un vídeo que uno de los dos dejó «hecho» sigue hecho (sin error ni reintento pendiente). En lo demás gana «mio».
 Si «mio» o «suyo» no se pueden leer, falla: un «{}» haría creer que el otro lo borró todo.
 """
@@ -16,13 +16,9 @@ import sys
 FALTA = object()
 
 
-def _es_lista_de_ideas(*listas):
-    return all(isinstance(x, list) and all(isinstance(i, dict) and "n" in i for i in x) for x in listas)
-
-
 MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
 FECHAS_MAX = {"actualizado", "desde"}   # fechas ISO que solo avanzan
-LISTAS_CONJUNTO = {"vistos"}   # sin orden: se suman los añadidos de los dos
+LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "portadas", "titulos", "subtitulos"}   # sin orden: se suman
 
 
 def mezclar(base, mio, suyo, clave=None):
@@ -55,22 +51,6 @@ def mezclar(base, mio, suyo, clave=None):
         return out
     if isinstance(mio, list) and isinstance(suyo, list):
         b = base if isinstance(base, list) else []
-        if _es_lista_de_ideas(mio, suyo, b):
-            pb, pm, ps = ({i["n"]: i for i in x} for x in (b, mio, suyo))
-            out, extra = [], []
-            for n in sorted(set(pm) | set(ps) | set(pb)):
-                if n not in pb and n in pm and n in ps and (pm[n].get("inicio"), pm[n].get("fin")) != (
-                        ps[n].get("inicio"), ps[n].get("fin")):
-                    out.append(ps[n])                   # dos ideas nuevas distintas con el mismo número:
-                    extra.append(dict(pm[n]))           # no se funden; la mía va al final con otro número
-                    continue
-                v = mezclar(pb.get(n, FALTA), pm.get(n, FALTA), ps.get(n, FALTA))
-                if v is not FALTA:
-                    out.append(v)
-            for i in extra:
-                i["n"] = max(x["n"] for x in out) + 1
-                out.append(i)
-            return out
         if clave not in LISTAS_CONJUNTO:
             return mio
         # Listas tipo conjunto: se respetan los borrados de cada lado y se suman los añadidos de ambos

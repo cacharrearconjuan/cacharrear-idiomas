@@ -72,7 +72,9 @@ def detectar(conf, ruta, idiomas, registro=print):
         if not isinstance(bs, list):
             raise ia.FalloIA("sin «bloques»")
         for b in bs:
-            caja = (b or {}).get("caja")
+            if not isinstance(b, dict):
+                raise ia.FalloIA("bloque mal formado")
+            caja = b.get("caja")
             if not (isinstance(caja, list) and len(caja) == 4 and all(isinstance(x, (int, float)) for x in caja)):
                 raise ia.FalloIA("caja mal formada")
             if not all(str(((b.get("traducciones") or {}).get(c)) or "").strip() for c in idiomas):

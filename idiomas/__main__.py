@@ -32,7 +32,8 @@ def main():
     conf = principal.cargar_conf()
     ent = entradas()
     if x.modo == "diagnostico":
-        sys.exit(0 if principal.diagnostico(conf) else 1)
+        # (el vídeo, opcional, también del evento; y solo si tiene pinta de id: nunca otra cosa al registro)
+        sys.exit(0 if principal.diagnostico(conf, youtube.id_de(x.video or ent.get("video"))) else 1)
     if x.modo == "toca":
         # Qué vídeo procesar en este trabajo: el pedido a mano (solo si vale: público, del canal…) o el siguiente
         # pendiente. Solo un id que vale llega a los pasos siguientes (y a sus registros)
@@ -63,7 +64,9 @@ def main():
     limpia = x.portada_limpia or (ent.get("portada_limpia") if x.a_mano else "") or ""
     ok = principal.procesar(conf, x.estado, vid, x.trabajo,
                             [i.strip() for i in idiomas.split(",") if i.strip()] or None, limpia, a_mano=x.a_mano)
-    sys.exit(0 if ok else 1)                        # (en rojo en Actions si no llegó el paquete)
+    # En rojo en Actions si no llegó el paquete; None = nada que hacer (sin proxy en una ronda automática, o ya en
+    # marcha en otro trabajo): en verde, para no mandar correos de fallo cada 3 h con el OMV apagado
+    sys.exit(0 if ok or ok is None else 1)
 
 
 if __name__ == "__main__":
