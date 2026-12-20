@@ -864,3 +864,16 @@ class TestEdicionYouTube(ConRed):
                                                                                         "trackKind": "standard"}}]})
         self.assertTrue(self.ye.publicar_subtitulo("t", "abcdefghijk", "hi", "/no/existe.srt"))
         self.assertFalse([p for p in self.pedidos if "upload" in p[0]])
+
+
+class TestVoces(unittest.TestCase):
+    def test_voz_retirada_usa_otra_del_mismo_idioma(self):
+        lista = [{"ShortName": "fr-FR-DeniseNeural", "Locale": "fr-FR", "Gender": "Female"},
+                 {"ShortName": "fr-FR-RemyMultilingualNeural", "Locale": "fr-FR", "Gender": "Male"},
+                 {"ShortName": "fr-CA-JeanNeural", "Locale": "fr-CA", "Gender": "Male"},
+                 {"ShortName": "hi-IN-MadhurNeural", "Locale": "hi-IN", "Gender": "Male"}]
+        with mock.patch.object(doblar, "_VOCES", lista):
+            self.assertEqual(doblar.elegir_voz("fr-FR-HenriNeural", lambda *_: None), "fr-FR-RemyMultilingualNeural")
+            self.assertEqual(doblar.elegir_voz("hi-IN-MadhurNeural"), "hi-IN-MadhurNeural")
+            with self.assertRaises(doblar.FalloDoblaje):
+                doblar.elegir_voz("zh-CN-YunxiNeural")

@@ -32,6 +32,33 @@ def _edge(texto, voz, ruta, tope=60):
     asyncio.run(una())
 
 
+_VOCES = None
+
+
+def voces_disponibles():
+    """[{ShortName, Locale, Gender}] de edge-tts (una vez por ejecución)."""
+    global _VOCES
+    if _VOCES is None:
+        import edge_tts  # noqa: WPS433
+        _VOCES = list(asyncio.run(edge_tts.list_voices()))
+    return _VOCES
+
+
+def elegir_voz(preferida, registro=print):
+    """La voz pedida si existe; si Microsoft la ha retirado, otra del mismo idioma y país (masculina si la hay)."""
+    voces = voces_disponibles()
+    if any(v.get("ShortName") == preferida for v in voces):
+        return preferida
+    local = "-".join(preferida.split("-")[:2])
+    mismas = [v for v in voces if v.get("Locale") == local]
+    if not mismas:
+        raise FalloDoblaje(f"no hay ninguna voz de {local}")
+    mismas.sort(key=lambda v: (v.get("Gender") != "Male", "Multilingual" not in v.get("ShortName", ""),
+                               v.get("ShortName", "")))
+    registro(f"[voz] {preferida} ya no existe: uso {mismas[0]['ShortName']}")
+    return mismas[0]["ShortName"]
+
+
 def sintetizar(textos, voz, carpeta, simultaneas=4, registro=print, corte=15):
     """[ruta mp3 o None] de cada texto, con `simultaneas` a la vez y 3 intentos por frase. Si fallan `corte`
     frases sin que haya salido ninguna (el servicio no responde desde aquí), se para ese idioma enseguida."""
@@ -217,6 +244,8 @@ def exportar(muestras, tasa, salida, bitrate="96k"):
 def doblar(frases, textos, voz, original_wav, carpeta, conf_audio, salida, registro=print):
     """Todo el doblaje de un idioma → (ruta del .m4a, avisos)."""
     os.makedirs(carpeta, exist_ok=True)
+    if TTS is None:
+        voz = elegir_voz(voz, registro)
     clips = sintetizar(textos, voz, carpeta, conf_audio.get("simultaneas_tts", 4), registro)
     original, tasa = leer_wav(original_wav)
     pista, avisos = mezclar(frases, clips, original, tasa, conf_audio, registro)

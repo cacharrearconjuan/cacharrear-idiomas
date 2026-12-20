@@ -454,16 +454,13 @@ def diagnostico(conf, video_id=""):
         RuntimeError("falta GROQ_API_KEY")))
 
     def voces():
-        import asyncio
-        import edge_tts
-        hay = {v["ShortName"] for v in asyncio.run(edge_tts.list_voices())}
-        faltan = [x["voz"] for x in conf["idiomas"].values() if x.get("doblar") and x["voz"] not in hay]
-        if faltan:
-            raise RuntimeError("no existen estas voces: " + ", ".join(faltan))
+        elegidas = {c: doblar.elegir_voz(x["voz"], lambda *_: None) for c, x in conf["idiomas"].items()
+                    if x.get("doblar")}
+        cambiadas = [f"{c}: {conf['idiomas'][c]['voz']} → {v}" for c, v in elegidas.items() if v != conf["idiomas"][c]["voz"]]
         import tempfile
         d = tempfile.mkdtemp()
         try:                                        # y una palabra de verdad, desde la IP de GitHub
-            voz = next(x["voz"] for x in conf["idiomas"].values() if x.get("doblar"))
+            voz = next(iter(elegidas.values()))
             ruta = os.path.join(d, "prueba.mp3")
             doblar._edge("Bonjour", voz, ruta, 30)
             if not os.path.exists(ruta) or os.path.getsize(ruta) < 500:
@@ -471,7 +468,8 @@ def diagnostico(conf, video_id=""):
             tam = os.path.getsize(ruta)
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        return f"voces de {', '.join(c for c, x in conf['idiomas'].items() if x.get('doblar'))}; síntesis real {tam} bytes"
+        return (f"voces: {', '.join(f'{c} {v}' for c, v in elegidas.items())}; síntesis real {tam} bytes"
+                + (f" (sustituidas: {'; '.join(cambiadas)})" if cambiadas else ""))
     ok &= _probar("Voces (edge-tts)", voces)
 
     def fuentes():
