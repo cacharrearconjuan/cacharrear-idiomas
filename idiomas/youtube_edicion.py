@@ -19,7 +19,7 @@ import os
 import re
 import urllib.parse
 
-from . import red
+from . import red, traducir
 from .youtube import TOKEN
 
 API = "https://www.googleapis.com/youtube/v3"
@@ -116,7 +116,16 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
     if not sn.get("defaultLanguage"):
         return [], ["el vídeo no tiene idioma del título puesto: en Studio → Detalles → Idioma del título y la "
                     "descripción → Español (España), y pídelo otra vez a mano (títulos sin subir)"]
-    hay = {normal(c) for c in antes}
+    # Una traducción que ya existe solo se cambia si es de un idioma `completo` y está mal (p. ej., el «chino» en
+    # español): las demás, de YouTube o de Juan, no se tocan nunca
+    malas = {}
+    for k, d in antes.items():
+        c = next((c for c, x in conf["idiomas"].items() if x.get("modo") == "completo"
+                  and normal(x.get("yt") or c) == normal(k)), None)
+        if c and (metadatos.get(c) or {}).get("titulo") and traducir.motivo_mala(
+                c, (d or {}).get("title"), (d or {}).get("description"), sn.get("title"), sn.get("description")):
+            malas[k] = c
+    hay = {normal(k) for k in antes if k not in malas}
     ya_estaban = [c for c, x in conf["idiomas"].items() if c in metadatos and x.get("modo") == "completo"
                   and normal(x.get("yt") or c) in hay]
     nuevos, avisos = {}, []
@@ -124,7 +133,7 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
         x = conf["idiomas"].get(c) or {}
         if x.get("modo") != "completo":
             continue
-        yt = x.get("yt") or c
+        yt = next((k for k, cc in malas.items() if cc == c), None) or x.get("yt") or c   # (la misma clave)
         if normal(yt) in hay or normal(yt) == original:
             continue
         t, d = " ".join(str(m.get("titulo") or "").split()), str(m.get("descripcion") or "").strip()
@@ -141,8 +150,10 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
     if set(cuerpo) != {"id", "localizations"} or cuerpo["id"] != yt_id:
         raise FalloEdicion("cuerpo de la petición no permitido")
     for k, v in antes.items():
-        if cuerpo["localizations"].get(k) != v:
+        if k not in malas and cuerpo["localizations"].get(k) != v:
             raise FalloEdicion("se iba a cambiar una traducción que ya existía: no subo nada")
+    if malas:
+        registro(f"[youtube] rehago traducciones que estaban mal: {', '.join(sorted(malas.values()))}")
     r = _pedir(acceso, "PUT", f"{API}/videos?part=localizations", yt_id, datos=cuerpo,
                cabeceras={"Content-Type": "application/json; charset=utf-8"}, timeout=60)
     if not r.ok:
@@ -159,7 +170,7 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
         despues = {}
     if not despues:
         despues = dict(antes, **nuevos)
-    faltan = [k for k in antes if despues.get(k) != antes[k]]
+    faltan = [k for k in antes if k not in malas and despues.get(k) != antes[k]]
     if faltan:                                      # (no debería pasar nunca: avisar fuerte)
         avisos.append(f"OJO: tras subir, cambiaron traducciones que ya había ({', '.join(faltan)}). Revísalo en Studio")
     ya = {normal(k) for k in despues}

@@ -312,8 +312,17 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf) or {}
     except youtube.FalloYouTube:
         info = {}
-    ya = {youtube_edicion.normal(c) for c in (info.get("localizations") or {})}
-    con_titulo = [c for c in completos if youtube_edicion.normal(conf["idiomas"][c].get("yt") or c) not in ya]
+    ya = {}
+    for k, d in (info.get("_textos") or {}).items():
+        ya[youtube_edicion.normal(k)] = d
+    con_titulo = []
+    for c in completos:
+        d = ya.get(youtube_edicion.normal(conf["idiomas"][c].get("yt") or c))
+        if d is None:
+            con_titulo.append(c)
+        elif traducir.motivo_mala(c, d["title"], d["description"], v["titulo"], v["descripcion"]):
+            registro(f"[procesar] {c}: la traducción del título en YouTube está mal: la rehago")
+            con_titulo.append(c)
     meta = traducir.metadatos(conf, v["titulo"], v["descripcion"], con_titulo, registro) if con_titulo else {}
     for c in con_titulo:
         if c not in meta:

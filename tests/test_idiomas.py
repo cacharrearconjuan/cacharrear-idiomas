@@ -465,11 +465,14 @@ class TestPaqueteEntero(ConRed):
                 return gemini({"bloques": [{"caja": [100, 100, 300, 900], "texto_es": "HOLA", "color_texto": "#FFFFFF",
                                             "color_borde": "#000000", "mayusculas": True,
                                             "traducciones": {c: "HELLO" for c in CONF["idiomas"]}}]})
+            escritura = {"zh-CN": " 中文标题", "hi": " हिंदी शीर्षक", "ar": " عنوان"}
             if "<titulo>" in texto:                             # (un idioma por petición)
                 c = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
-                return gemini({"titulo": "Title " + c, "descripcion": "https://x.y/z"})
+                return gemini({"titulo": "Title " + c + escritura.get(c, ""), "descripcion": "https://x.y/z"})
             ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
-            return gemini({"frases": [{"id": i, "texto": "one two three"} for i in ids]})
+            sistema = m["messages"][0]["content"]
+            t = "一二三四五" if "Chinese" in sistema else "एक दो तीन चार" if "Hindi" in sistema else "un deux trois"
+            return gemini({"frases": [{"id": i, "texto": t} for i in ids]})
         self.rutas["generativelanguage"] = g
 
         def tts(texto, voz, r):
@@ -773,7 +776,8 @@ class TestAuditoria2(ConRed):
         self.assertEqual(info["default_language"], "es-ES")
         self.assertEqual(sorted(info["localizations"]), ["en", "pt-BR"])
         self.assertFalse(info["localizations"]["pt-BR"]["descripcion"])
-        self.assertNotIn("T2", json.dumps(info))                 # solo códigos y longitudes, no los textos
+        visible = {k: v for k, v in info.items() if not k.startswith("_")}   # (lo que imprime el diagnóstico)
+        self.assertNotIn("T2", json.dumps(visible))              # solo códigos y longitudes, no los textos
         self.rutas["/videos?"] = item(CONF["canal_id"], "unlisted")
         self.assertIsNone(youtube.localizaciones("t", "abcdefghijk", CONF))
         self.rutas["/videos?"] = item("UCotro", "public")
@@ -813,7 +817,7 @@ class TestEdicionYouTube(ConRed):
                                      "status": {"privacyStatus": priv}, "localizations": locs}]})
 
     def test_no_toca_lo_que_ya_hay_ni_idiomas_solo_portada(self):
-        locs = {"en-US": {"title": "A", "description": "B"}, "zh-CN": {"title": "Ya", "description": "x"}}
+        locs = {"en-US": {"title": "A", "description": "B"}, "zh-CN": {"title": "已有的标题", "description": "x"}}
         puts = []
 
         def v(url, cab, datos, metodo):
@@ -822,10 +826,42 @@ class TestEdicionYouTube(ConRed):
                 return resp(200, {})
             return self._video(locs)
         self.rutas["/videos?"] = v
-        meta = {c: {"titulo": "T " + c, "descripcion": "D"} for c in ("fr", "zh-CN", "en", "hi")}
+        meta = {c: {"titulo": t, "descripcion": "D"} for c, t in (("fr", "T fr"), ("zh-CN", "新标题"), ("en", "T en"),
+                                                                ("hi", "नया शीर्षक"))}
         puestos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
         self.assertEqual(set(puts[0]["localizations"]), {"en-US", "zh-CN", "fr", "hi"})   # ni en (solo portada) ni zh
-        self.assertEqual(puts[0]["localizations"]["zh-CN"], {"title": "Ya", "description": "x"})
+        self.assertEqual(puts[0]["localizations"]["zh-CN"], {"title": "已有的标题", "description": "x"})
+
+    def test_rehace_solo_la_traduccion_mala_de_un_idioma_completo(self):
+        # El «chino» que subió una versión anterior… en español. El inglés (de YouTube) no se toca
+        locs = {"en-US": {"title": "Auto", "description": "auto"},
+                "zh-Hans": {"title": "Cómo INSTALAR AtlasOS", "description": "x"}}
+        puts = []
+
+        def v(url, cab, datos, metodo):
+            if metodo == "PUT":
+                puts.append(json.loads(datos))
+                return resp(200, {"localizations": json.loads(datos)["localizations"]})
+            return resp(200, {"items": [{"id": "abcdefghijk", "snippet": {
+                "channelId": CONF["canal_id"], "defaultLanguage": "es-ES", "title": "Cómo INSTALAR AtlasOS",
+                "description": ""}, "status": {"privacyStatus": "public"}, "localizations": locs}]})
+        self.rutas["/videos?"] = v
+        puestos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, {"zh-CN": {"titulo": "如何安装 AtlasOS",
+                                                                                   "descripcion": ""}}, lambda *_: None)
+        self.assertEqual(puts[0]["localizations"]["zh-Hans"]["title"], "如何安装 AtlasOS")
+        self.assertEqual(puts[0]["localizations"]["en-US"], {"title": "Auto", "description": "auto"})
+        self.assertEqual(puestos, ["zh-CN"])
+
+    def test_deteccion_de_idioma(self):
+        es = "¿Quieres exprimir al máximo tu PC con un Windows 11 mucho más rápido, limpio y ligero? 🚀"
+        self.assertTrue(traducir.motivo_mala("zh-CN", "Cómo INSTALAR AtlasOS", "", "Cómo INSTALAR AtlasOS", ""))
+        self.assertTrue(traducir.motivo_mala("zh-CN", "如何安装 AtlasOS", es + " 在这个保姆级教程中，我将教你如何使用全新的官方方法",
+                                             "x", es + " En este tutorial paso a paso te enseño"))
+        self.assertEqual(traducir.motivo_mala("zh-CN", "如何从零开始在 Windows 11 上安装 AtlasOS | Atlas Manager",
+                                              "想让你的电脑更快吗？在这个教程中我教你安装 AtlasOS。", "Cómo INSTALAR AtlasOS",
+                                              es), "")
+        self.assertTrue(traducir.motivo_mala("fr", "Cómo INSTALAR AtlasOS", "", "Cómo INSTALAR AtlasOS", ""))
+        self.assertEqual(traducir.motivo_mala("hi", "AtlasOS कैसे इंस्टॉल करें", "", "Cómo INSTALAR AtlasOS", ""), "")
 
     def test_sin_idioma_por_defecto_no_escribe(self):
         self.rutas["/videos?"] = self._video({}, default="")

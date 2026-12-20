@@ -86,7 +86,10 @@ def localizaciones(acceso, yt_id, conf):
             "default_audio_language": sn.get("defaultAudioLanguage") or "",
             "localizations": {c: {"titulo": bool((d or {}).get("title")), "descripcion": bool((d or {}).get("description")),
                                   "len_titulo": len((d or {}).get("title") or "")}
-                              for c, d in (v.get("localizations") or {}).items()}}
+                              for c, d in (v.get("localizations") or {}).items()},
+            # (los textos, solo para comprobar si una traducción está mal; nunca se imprimen)
+            "_textos": {c: {"title": (d or {}).get("title") or "", "description": (d or {}).get("description") or ""}
+                        for c, d in (v.get("localizations") or {}).items()}}
 
 
 def subidas(acceso, n=15):

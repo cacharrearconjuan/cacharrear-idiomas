@@ -10,6 +10,52 @@ URL = re.compile(r"https?://[^\s<>\"'«»（）\[\]{}]+")
 CAPITULO = re.compile(r"^\s*\(?(\d{1,2}:)?\d{1,2}:\d{2}\)?", re.M)
 
 
+# Letras propias de cada escritura: una traducción al chino, al hindi o al árabe tiene que llevarlas
+ESCRITURA = {"zh-CN": r"[\u3400-\u9fff]", "hi": r"[\u0900-\u097f]", "ar": r"[\u0600-\u06ff]"}
+
+
+def _limpio(t):
+    """Sin enlaces, hashtags ni marcas de capítulo (lo que se queda igual en cualquier idioma)."""
+    t = URL.sub(" ", str(t or ""))
+    t = re.sub(r"#\w+", " ", t)
+    return CAPITULO.sub(" ", t)
+
+
+def en_su_idioma(idioma, texto, original=""):
+    """¿Está `texto` de verdad en `idioma`? En chino, hindi y árabe, al menos un 20 % de sus letras son de su
+    escritura (los nombres como «AtlasOS» o «Windows 11» se quedan en latino); en los demás, no es el original."""
+    t = _limpio(texto)
+    letras = re.findall(r"[^\W\d_]", t)
+    if idioma in ESCRITURA:
+        propias = len(re.findall(ESCRITURA[idioma], t))
+        return propias >= 2 and propias >= 0.2 * len(letras)
+    return " ".join(t.lower().split()) != " ".join(_limpio(original).lower().split())
+
+
+def frases_sin_traducir(traduccion, original, minimo=30):
+    """Frases del original (de `minimo` letras o más, sin enlaces ni hashtags) que siguen tal cual en la traducción:
+    Gemini a veces deja en español el primer párrafo y traduce el resto."""
+    out = []
+    for linea in _limpio(original).splitlines():
+        for frase in re.split(r"(?<=[.!?¡¿…])\s+", linea):
+            f = " ".join(frase.split()).strip(" -–—·•✅👉🔥🚀💻")
+            if len(re.findall(r"[^\W\d_]", f)) >= minimo and f in " ".join(str(traduccion or "").split()):
+                out.append(f)
+    return out
+
+
+def motivo_mala(idioma, titulo, descripcion, titulo_es, descripcion_es):
+    """"" si el título y la descripción están bien traducidos; si no, por qué (para repetir o rehacer)."""
+    if not en_su_idioma(idioma, titulo, titulo_es):
+        return "el título no está traducido"
+    if descripcion_es and len(re.findall(r"[^\W\d_]", _limpio(descripcion_es))) >= 40:
+        if not en_su_idioma(idioma, descripcion, descripcion_es):
+            return "la descripción no está traducida"
+        if frases_sin_traducir(descripcion, descripcion_es):
+            return "la descripción tiene frases en español"
+    return ""
+
+
 def _glosario(conf):
     return ", ".join(conf.get("glosario_no_traducir") or [])
 
@@ -70,6 +116,9 @@ def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
             raise ia.FalloIA(f"enlaces distintos ({len(urls - _urls(desc))} faltan, {len(_urls(desc) - urls)} sobran)")
         if _capitulos(desc) != capitulos:           # los mismos capítulos, en el mismo orden
             raise ia.FalloIA("los capítulos no coinciden")
+        mala = motivo_mala(c, t, desc, titulo, descripcion)   # (p. ej., el título en chino… en español)
+        if mala:
+            raise ia.FalloIA(mala)
     x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro)
     return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip()}
 
@@ -101,6 +150,13 @@ def frases(conf, lista, idioma, registro=print):
                       and str(x.get("texto") or "").strip()}
             if len(ids - vistos) > max(1, len(ids) // 10):
                 raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
+            # Que estén de verdad en su idioma (una frase corta como «PS5» puede quedarse igual)
+            orig = {f["id"]: f["texto"] for f in fs}
+            malas = [x for x in xs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
+                     and int(x["id"]) in orig and len(re.findall(r"[^\W\d_]", orig[int(x["id"])])) >= 12
+                     and not en_su_idioma(idioma, str(x.get("texto") or ""), orig[int(x["id"])])]
+            if len(malas) > max(1, len(fs) // 5):
+                raise ia.FalloIA(f"{len(malas)} frases sin traducir a {idioma}")
         try:
             o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
         except ia.FalloIA as ex:
