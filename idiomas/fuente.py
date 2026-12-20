@@ -94,10 +94,14 @@ def pista_whisper(glosario):
     return ", ".join(glosario[:24]) + "."
 
 
-def _es_la_pista(texto, pista):
+def _es_la_pista(texto, pista, sin_voz=0.0):
+    """¿Es la propia pista repetida por Whisper en un silencio? Solo si casi todo (80 %) son palabras de la pista y
+    son 5 o más, o si además Whisper dice que casi no hay voz: «PS5 Jailbreak con GoldHEN» es una frase de verdad."""
     t = set(re.findall(r"\w+", texto.lower()))
     p = set(re.findall(r"\w+", pista.lower()))
-    return len(t) >= 3 and len(t & p) >= max(3, int(len(t) * 0.6))
+    if not t or len(t & p) < 0.8 * len(t):
+        return False
+    return len(t) >= 5 or (sin_voz > 0.5 and len(t) >= 2)
 
 
 def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
@@ -141,8 +145,8 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
             segmentos = []
         for s in segmentos:
             texto = " ".join(str(s.get("text") or "").split())
-            if (not texto or INVENTADAS.search(texto) or float(s.get("no_speech_prob") or 0) > 0.8
-                    or _es_la_pista(texto, pista)):
+            nsp = float(s.get("no_speech_prob") or 0)
+            if not texto or INVENTADAS.search(texto) or nsp > 0.8 or _es_la_pista(texto, pista, nsp):
                 continue
             frases.append((round(desde + float(s.get("start") or 0), 2), round(desde + float(s.get("end") or 0), 2),
                            texto))
@@ -151,11 +155,22 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
     return frases
 
 
+def limpiar(segmentos):
+    """En orden, sin trozos de duración cero o invertidos y sin solapes (Whisper a veces repite tiempos)."""
+    out = []
+    for a, b, t in sorted(segmentos, key=lambda x: (x[0], x[1])):
+        if out and a < out[-1][1]:
+            a = out[-1][1]
+        if b - a > 0.05:
+            out.append((round(a, 2), round(b, 2), t))
+    return out
+
+
 def agrupar(segmentos, max_s=8.0, pausa=0.6):
     """Frases naturales de unos 3-8 s: se juntan los trozos seguidos (menos de `pausa` s entre ellos) mientras
     el anterior no acabe en punto y no pase de `max_s`. Así la traducción y la voz no van a saltos."""
     out = []
-    for a, b, t in segmentos:
+    for a, b, t in limpiar(segmentos):
         if out:
             pa, pb, pt = out[-1]
             if a - pb < pausa and b - pa <= max_s and not re.search(r"[.?!…]$", pt):

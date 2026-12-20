@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Mezcla a tres bandas de estado.json cuando dos trabajos lo guardan a la vez.
+"""Mezcla a tres bandas de estado.json cuando dos trabajos lo guardan a la vez (la ronda automática y un
+pedido a mano, por ejemplo).
 
     python3 mezclar.py base.json mio.json suyo.json > mezclado.json
 
 base = lo que había al empezar; mio = lo que deja este trabajo; suyo = lo que hay ahora en la rama.
-Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave, las
-listas de ideas por su número «n», las listas tipo conjunto (gustos, avisos) se juntan, las fechas de
-«latido» y «actualizado» se quedan con la más reciente, y en lo demás (también las listas con orden, como
-los trozos o los momentos, que juntadas salían duplicadas) gana «mio».
+Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave, «vistos» se
+junta (sin orden), «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
+un vídeo que uno de los dos dejó «hecho» sigue hecho (sin error ni reintento pendiente). En lo demás gana «mio».
 Si «mio» o «suyo» no se pueden leer, falla: un «{}» haría creer que el otro lo borró todo.
 """
 import json
@@ -20,7 +20,7 @@ def _es_lista_de_ideas(*listas):
     return all(isinstance(x, list) and all(isinstance(i, dict) and "n" in i for i in x) for x in listas)
 
 
-MONOTONOS = {"intentos"}   # contadores que solo crecen (offset de Telegram): gana el mayor
+MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
 FECHAS_MAX = {"actualizado", "desde"}   # fechas ISO que solo avanzan
 LISTAS_CONJUNTO = {"vistos"}   # sin orden: se suman los añadidos de los dos
 
@@ -47,6 +47,11 @@ def mezclar(base, mio, suyo, clave=None):
             v = mezclar(b.get(k, FALTA), mio.get(k, FALTA), suyo.get(k, FALTA), k)
             if v is not FALTA:
                 out[k] = v
+        # Un vídeo que un trabajo entregó no vuelve a «esperando» ni a «error» por lo que guardó el otro
+        if "hecho" in (mio.get("estado"), suyo.get("estado")) and "estado" in out:
+            out["estado"] = "hecho"
+            out.pop("error", None)
+            out.pop("reintentar_en", None)
         return out
     if isinstance(mio, list) and isinstance(suyo, list):
         b = base if isinstance(base, list) else []

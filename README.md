@@ -70,7 +70,14 @@ Actions → **idiomas** → *Run workflow*:
 - Todo es público (repo, registros, artefactos y rama `estado`): solo se procesan vídeos públicos del canal
   `UC6efY3r4Oiy0ns4ZEAVw4_A`. En el estado y los registros no hay nada de vídeos privados, ni direcciones de
   googlevideo, ni la IP de casa (`::add-mask::`, `sin_urls`), ni claves.
-- Sin cookies de YouTube en la nube. Acciones fijadas por SHA, permisos mínimos y entradas siempre por `env:`.
+- Sin cookies de YouTube en la nube. Acciones fijadas por SHA y permisos mínimos; los secretos solo en los pasos
+  que los usan.
+- Lo que se escribe a mano al lanzar el workflow (vídeo, idiomas, portada limpia) lo lee Python del propio evento
+  (`GITHUB_EVENT_PATH`), nunca de `env:`, porque Actions enseña el `env:` de cada paso en el registro público.
+  A los pasos siguientes solo pasa un id ya comprobado (público y del canal).
+- La portada limpia solo se baja por `https` de un servidor de internet (nunca de la red de casa ni de la
+  tailnet), solo si es una imagen y como mucho 15 MB.
+- Sin el proxy de casa, el trabajo sale sin gastar un intento del vídeo. Hasta 45 min solo; a mano, hasta 90.
 
 ## Pruebas
 

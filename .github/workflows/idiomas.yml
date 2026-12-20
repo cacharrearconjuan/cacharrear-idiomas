@@ -40,11 +40,8 @@ jobs:
       contents: write                     # solo para guardar la rama «estado»
     env:
       PYTHONUNBUFFERED: "1"
-      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
-      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
-      YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
-      TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    # Los secretos, solo en los pasos que los usan (toca y procesar): ni la acción de Tailscale ni la de subir el
+    # artefacto los ven
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: Traer el estado
@@ -62,11 +59,15 @@ jobs:
       # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal
       - name: Qué vídeo toca
         id: toca
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
+          TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -m idiomas toca --estado _estado/estado.json
-      - name: Instalar ffmpeg, rsvg-convert y las fuentes Noto
-        if: steps.toca.outputs.video != ''
-        timeout-minutes: 20
-        run: bash herramientas/instalar.sh
+      # Primero el proxy (es lo que más falla: si no está, procesar sale sin gastar un intento del vídeo y no se
+      # pierden 5 min instalando)
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
         if: steps.toca.outputs.video != ''
@@ -88,14 +89,24 @@ jobs:
           else
             echo "el proxy no responde"
           fi
+      - name: Instalar ffmpeg, rsvg-convert y las fuentes Noto
+        if: steps.toca.outputs.video != '' && env.YT_PROXY != ''
+        timeout-minutes: 20
+        run: bash herramientas/instalar.sh
       - name: Doblaje, subtítulos, títulos y portadas
         if: steps.toca.outputs.video != ''
         timeout-minutes: 140
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
+          A_MANO: ${{ steps.toca.outputs.a_mano }}
+          GH_TOKEN: ${{ github.token }}   # (para guardar ya el «procesando» en la rama estado)
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          A_MANO: ${{ steps.toca.outputs.a_mano }}
+          TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
@@ -132,8 +143,10 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar
-        timeout-minutes: 20
-        run: bash herramientas/instalar.sh
+        timeout-minutes: 25
+        run: |
+          python -m pip install -q -r requirements.txt
+          bash herramientas/instalar.sh
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
         continue-on-error: true

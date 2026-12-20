@@ -3,6 +3,7 @@ grupo de Telegram con el bot de órdenes (TELEGRAM_ORDENES_TOKEN) SOLO enviando:
 (getUpdates), que los lee directo-a-shorts y dos lectores se quitan los mensajes."""
 import json
 import os
+import time
 import zipfile
 
 from . import red
@@ -59,12 +60,29 @@ def empaquetar(carpeta, v, metadatos, conf, doblados, portadas, prompts_txt, avi
     return completo, textos, audios
 
 
+def _con_reintentos(hacer, intentos=3):
+    """Telegram a veces da 429 o 5xx un momento: 3 intentos, esperando 5 y 15 s (o lo que pida con retry_after)."""
+    r = None
+    for k in range(intentos):
+        r = hacer()
+        if r.ok or (r.status and r.status < 500 and r.status != 429):
+            return r
+        if k < intentos - 1:
+            espera = 5 * 3 ** k
+            try:
+                espera = max(espera, int(json.loads(r.cuerpo or b"{}").get("parameters", {}).get("retry_after", 0)))
+            except (ValueError, AttributeError, TypeError):
+                pass
+            time.sleep(min(espera, 60))
+    return r
+
+
 def mandar(texto):
     if not (token() and chat()):
         print("[telegram] sin TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID; no se manda el mensaje")
         return False
-    r = red.pedir(API.format(token=token(), metodo="sendMessage"), timeout=30,
-                  datos={"chat_id": chat(), "text": texto[:4000], "disable_web_page_preview": True})
+    r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendMessage"), timeout=30, datos={
+        "chat_id": chat(), "text": texto[:4000], "disable_web_page_preview": True}))
     if not r.ok:
         print(f"[telegram] no se pudo mandar el mensaje (HTTP {r.status})")
     return r.ok
@@ -82,8 +100,8 @@ def mandar_archivo(ruta, pie=""):
         cuerpo += (f'--{limite}\r\nContent-Disposition: form-data; name="document"; '
                    f'filename="{os.path.basename(ruta)}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
         cuerpo += f.read() + f"\r\n--{limite}--\r\n".encode()
-    r = red.pedir(API.format(token=token(), metodo="sendDocument"), timeout=600, datos=cuerpo,
-                  cabeceras={"Content-Type": "multipart/form-data; boundary=" + limite})
+    r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendDocument"), timeout=600, datos=cuerpo,
+                                          cabeceras={"Content-Type": "multipart/form-data; boundary=" + limite}))
     if not r.ok:
         print(f"[telegram] no se pudo mandar {os.path.basename(ruta)} (HTTP {r.status})")
     return r.ok
@@ -92,13 +110,13 @@ def mandar_archivo(ruta, pie=""):
 def enviar(v, metadatos, completo, textos, audios, conf, enlace_artefacto="", avisos=()):
     """Resumen + ZIP (si cabe en Telegram, el completo; si no, el de textos y cada audio aparte)."""
     tope = float(conf.get("telegram_max_mb", 48)) * 1024 * 1024
-    lineas = [f"🌍 🔧 Idiomas listos — «{v['titulo']}»",
-              f"Súbelos en Studio → Idiomas: https://studio.youtube.com/video/{v['id']}/translations", ""]
+    lineas = [f"🌍 🔧 Idiomas listos — «{v['titulo']}»"]
+    if enlace_artefacto:                            # (lo primero: si algún archivo no llega, está ahí)
+        lineas += [f"Todo el paquete (7 días): {enlace_artefacto}"]
+    lineas += [f"Súbelos en Studio → Idiomas: https://studio.youtube.com/video/{v['id']}/translations", ""]
     lineas += [f"{c}: {m['titulo']}" for c, m in metadatos.items()]
     if avisos:
         lineas += [""] + [f"⚠️ {a}" for a in avisos]
-    if enlace_artefacto:
-        lineas += ["", f"Todo también aquí (7 días): {enlace_artefacto}"]
     ok = mandar("\n".join(lineas))
     if os.path.getsize(completo) <= tope:
         return mandar_archivo(completo, "Paquete completo: abre LEEME_SUBIR.txt") and ok

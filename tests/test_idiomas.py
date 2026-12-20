@@ -98,8 +98,28 @@ class TestFrasesYSrt(unittest.TestCase):
 
     def test_la_pista_de_whisper_no_cuela(self):
         p = fuente.pista_whisper(CONF["glosario_no_traducir"])
-        self.assertTrue(fuente._es_la_pista("PS5, PS4, FPKG, PKG.", p))
+        self.assertTrue(fuente._es_la_pista("PS5, PS4, FPKG, PKG, GoldHEN.", p))
+        self.assertTrue(fuente._es_la_pista("PS5, PS4.", p, sin_voz=0.9))      # corta, pero Whisper no oye voz
+        self.assertFalse(fuente._es_la_pista("PS5, PS4.", p))
         self.assertFalse(fuente._es_la_pista("Instala el PKG desde el menú", p))
+        self.assertFalse(fuente._es_la_pista("PS5 Jailbreak con GoldHEN", p))  # frase de verdad: se queda
+
+    def test_limpiar_quita_solapes_y_restos(self):
+        segs = [(5.0, 6.0, "b"), (0.0, 2.0, "a"), (1.5, 3.0, "a2"), (7.0, 7.03, "x")]
+        out = fuente.limpiar(segs)
+        self.assertEqual([t for _, _, t in out], ["a", "a2", "b"])
+        self.assertTrue(all(out[k][1] <= out[k + 1][0] for k in range(len(out) - 1)))
+
+    def test_srt_fin_siempre_despues_de_inicio(self):
+        fs = [{"ini": 1.0, "fin": 1.0, "texto": "hola"}, {"ini": 1.02, "fin": 2.0, "texto": "adiós"}]
+        bloques = traducir.srt(fs, ["hello", None]).strip().split("\n\n")
+        self.assertIn("adiós", bloques[1])                    # la que no salió va en español
+        def seg(t):
+            h, m, x = t.strip().replace(",", ".").split(":")
+            return int(h) * 3600 + int(m) * 60 + float(x)
+        for b in bloques:
+            ini, fin = (seg(t) for t in b.splitlines()[1].split("-->"))
+            self.assertGreater(fin, ini)
 
 
 class TestGemini(ConRed):
@@ -165,9 +185,26 @@ class TestGemini(ConRed):
             return gemini({"frases": [{"id": i, "texto": f"phrase {i}"} for i in ids if i != 50]})
         self.rutas["generativelanguage"] = g
         out = traducir.frases(CONF, fs, "fr", lambda *_: None)
-        self.assertEqual(tandas, [40, 40, 10])
+        self.assertEqual(tandas, [65, 25])
         self.assertEqual(out[0], "phrase 1")
         self.assertIsNone(out[49])                              # la que faltó: None (el .srt la pone en español)
+
+    def test_tanda_que_falla_se_parte_en_dos(self):
+        fs = [{"id": k, "ini": k * 3.0, "fin": k * 3.0 + 2.5, "texto": f"frase {k}"} for k in range(1, 41)]
+        tandas = []
+
+        def g(url, cab, datos, metodo):
+            texto = json.loads(datos)["messages"][1]["content"]
+            ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+            tandas.append(len(ids))
+            if len(ids) > 20:
+                return gemini({"nada": 1})                      # la tanda grande no sale bien
+            return gemini({"frases": [{"id": i, "texto": f"p{i}"} for i in ids]})
+        self.rutas["generativelanguage"] = g
+        out = traducir.frases(CONF, fs, "fr", lambda *_: None)
+        self.assertEqual(out[39], "p40")
+        self.assertIn(20, tandas)
+        self.assertNotIn(None, out)
 
 
 class TestFuente(unittest.TestCase):
@@ -195,12 +232,37 @@ class TestDoblaje(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_fondo_solo_en_pausas_largas(self):
-        fs = [{"ini": 0.5, "fin": 2.0}, {"ini": 2.3, "fin": 4.0}, {"ini": 7.0, "fin": 9.0}]
+        fs = [(0.5, 2.0), (2.3, 4.0), (7.0, 9.0)]
         g = doblar.envolvente_fondo(fs, 10 * 1000, 1000)
         self.assertEqual(g[1000], 0.0)                          # habla Juan
         self.assertEqual(g[2150], 0.0)                          # pausa corta (0,3 s): nada
         self.assertAlmostEqual(float(g[5500]), 0.85)             # pausa de 3 s: el sonido original
         self.assertLess(float(g[4001]), 0.1)                     # con rampa
+
+    def test_fondo_sin_voz_en_espanol(self):
+        g = doblar.envolvente_fondo([], 10 * 1000, 1000)        # vídeo sin nada de voz: suena todo el original
+        self.assertAlmostEqual(float(g[5000]), 0.85)
+        self.assertEqual(doblar.unir([(3, 4), (1, 2), (1.5, 3.5)]), [[1.0, 4.0]])
+
+    def test_el_doblaje_retrasado_no_deja_sonar_el_original(self):
+        # Juan calla de 3 a 6 s, pero el doblaje de la 1.ª frase (larga) suena hasta las 5,3: ahí no va el original
+        orig = np.full(24000 * 10, 0.3, np.float32)
+        clip = os.path.join(self.d, "c.mp3")
+        doblar.TTS("a " * 20, "x", clip)                     # 5,3 s de «voz»
+        conf = dict(CONF["audio"], atempo_max=1.0)
+        fs = [{"ini": 0.0, "fin": 3.0}, {"ini": 6.0, "fin": 8.0}]
+        voz, avisos = doblar.mezclar(fs, [clip, None], orig, 24000, conf, lambda *_: None)
+        self.assertLess(abs(float(voz[int(5.0 * 24000)])), 0.31)   # solo doblaje (tono), sin sumar el 0,3 de fondo
+        self.assertEqual(avisos, [])
+
+    def test_la_voz_que_no_responde_corta_pronto(self):
+        llamadas = []
+        doblar.TTS = lambda t, v, r: llamadas.append(t) or (_ for _ in ()).throw(RuntimeError("403"))
+        with mock.patch("time.sleep", lambda s: None):
+            with self.assertRaises(doblar.FalloDoblaje) as cm:
+                doblar.sintetizar(["hola"] * 200, "x", self.d, simultaneas=1, registro=lambda *_: None)
+        self.assertIn("no responde", str(cm.exception))
+        self.assertLess(len(llamadas), 3 * 20)                  # no 600 intentos
 
     def test_doblaje_real_coloca_acelera_y_exporta(self):
         orig = os.path.join(self.d, "orig.wav")
@@ -209,8 +271,9 @@ class TestDoblaje(unittest.TestCase):
         textos = ["una dos tres cuatro", "una frase demasiado larga para caber en su hueco de verdad", "fin"]
         logs = []
         salida = os.path.join(self.d, "audio_fr.m4a")
-        doblar.doblar(fs, textos, "fr-FR-HenriNeural", orig, os.path.join(self.d, "voz"), CONF["audio"], salida,
-                      logs.append)
+        _, avisos = doblar.doblar(fs, textos, "fr-FR-HenriNeural", orig, os.path.join(self.d, "voz"), CONF["audio"],
+                                  salida, logs.append)
+        self.assertEqual(avisos, [])
         p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=sample_rate,codec_name",
                             "-of", "json", salida], capture_output=True, text=True)
         info = json.loads(p.stdout)
@@ -221,7 +284,7 @@ class TestDoblaje(unittest.TestCase):
         # Mezcla: el tono de 1 kHz del original (la «voz» en español) no suena donde habla el doblaje
         original, tasa = doblar.leer_wav(orig)
         clips = doblar.sintetizar(textos, "x", os.path.join(self.d, "v2"))
-        mezcla = doblar.mezclar(fs, clips, original, tasa, CONF["audio"])
+        mezcla, _ = doblar.mezclar(fs, clips, original, tasa, CONF["audio"])
         trozo = mezcla[int(1.4 * tasa):int(1.9 * tasa)]
         espectro = np.abs(np.fft.rfft(trozo))
         f = np.fft.rfftfreq(len(trozo), 1 / tasa)
@@ -347,9 +410,9 @@ class TestPaqueteEntero(ConRed):
                 return gemini({"bloques": [{"caja": [100, 100, 300, 900], "texto_es": "HOLA", "color_texto": "#FFFFFF",
                                             "color_borde": "#000000", "mayusculas": True,
                                             "traducciones": {c: "HELLO" for c in CONF["idiomas"]}}]})
-            if "<titulo>" in texto:
-                return gemini({"idiomas": {c: {"titulo": "Title " + c, "descripcion": "https://x.y/z"}
-                                           for c in CONF["idiomas"]}})
+            if "<titulo>" in texto:                             # (un idioma por petición)
+                c = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
+                return gemini({"titulo": "Title " + c, "descripcion": "https://x.y/z"})
             ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
             return gemini({"frases": [{"id": i, "texto": "one two three"} for i in ids]})
         self.rutas["generativelanguage"] = g
@@ -360,7 +423,7 @@ class TestPaqueteEntero(ConRed):
         doblar.TTS = tts
         segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
         env = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c",
-               "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1"}
+               "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1", "YT_PROXY": "http://proxy:8888"}
         try:
             with mock.patch.dict(os.environ, env), mock.patch.object(fuente, "bajar_audio", lambda i, c: audio), \
                     mock.patch.object(fuente, "transcribir", lambda *a, **k: segs):
@@ -379,6 +442,20 @@ class TestPaqueteEntero(ConRed):
         self.assertIn("sendDocument", enviados)
         self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
         self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["estado"], "hecho")
+        meta = json.loads(z.read("titulos_y_descripciones.json"))
+        leeme = z.read("LEEME_SUBIR.txt").decode()
+        for c in CONF["idiomas"]:                               # los 6 títulos, cada uno en su idioma
+            self.assertIn("Title " + c, json.dumps(meta, ensure_ascii=False))
+            self.assertIn("Title " + c, leeme)
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_sin_proxy_no_gasta_intento(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"videos": {"abcdefghijk": {"estado": "esperando", "intentos": 1}}}, ruta)
+        with mock.patch.dict(os.environ, {"YT_PROXY": ""}):
+            self.assertFalse(principal.procesar(CONF, ruta, "abcdefghijk", d, registro=lambda *_: None))
+        self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["intentos"], 1)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -394,11 +471,16 @@ class TestRevision(ConRed):
                 return resp(429, {"error": {"details": [{"retryDelay": "37s"}]}})
             return gemini({"ok": 1})
         self.rutas["generativelanguage"] = g
-        with mock.patch("time.sleep", esperas.append):
+        reloj = [1000.0]
+
+        def dormir(x):
+            esperas.append(x)
+            reloj[0] += x
+        with mock.patch("time.sleep", dormir), mock.patch("time.time", lambda: reloj[0]):
             ia.pedir(CONF, "s", "c")
             self.assertIn(37.0, esperas)
             ia.reiniciar()
-            ahora_ = __import__("time").time()
+            ahora_ = reloj[0]
             for m in CONF["ia"]["modelos_texto"]:
                 ia.ESTADO["enfria"][m] = ahora_ + 30
             esperas.clear()
@@ -456,3 +538,48 @@ class TestRevision(ConRed):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCorrecciones(unittest.TestCase):
+    """Lo que pidió Gemini en su auditoría del repo."""
+
+    def test_mezclar_no_deshace_un_hecho(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "herramientas"))
+        import mezclar
+        base = {"videos": {"a": {"estado": "procesando", "intentos": 1}}}
+        mio = {"videos": {"a": {"estado": "hecho", "intentos": 1, "actualizado": "2026-12-20T10:00:00Z"}}}
+        suyo = {"videos": {"a": {"estado": "esperando", "intentos": 2, "error": "x", "reintentar_en": "z",
+                                 "actualizado": "2026-12-20T11:00:00Z"}}}
+        for m, s_ in ((mio, suyo), (suyo, mio)):
+            out = mezclar.mezclar(base, m, s_)["videos"]["a"]
+            self.assertEqual(out["estado"], "hecho")
+            self.assertNotIn("error", out)
+            self.assertNotIn("reintentar_en", out)
+
+    def test_portada_limpia_solo_de_internet(self):
+        for url in ("http://example.com/a.jpg", "https://localhost/a.jpg", "https://127.0.0.1/a.jpg",
+                    "https://100.101.102.103/a.jpg", "https://192.168.1.10/a.jpg", "https://10.0.0.5/x.png",
+                    "https://[::1]/a.png", "file:///etc/passwd", ""):
+            self.assertFalse(principal.url_segura(url), url)
+        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("100.64.0.9", 443))]):
+            self.assertFalse(principal.url_segura("https://casa.ejemplo.com/a.jpg"))   # DNS que apunta a la tailnet
+        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("142.250.184.14", 443))]):
+            self.assertTrue(principal.url_segura("https://i.ytimg.com/vi/x/maxresdefault.jpg"))
+
+    def test_chino_no_parte_palabras_latinas(self):
+        texto = "破解PS5越狱GoldHEN教程"
+        for lineas in portada._opciones(texto, "zh-CN"):
+            if len(lineas) == 2:
+                for pal in ("PS5", "GoldHEN"):
+                    self.assertTrue(pal in lineas[0] or pal in lineas[1], lineas)
+
+    def test_idioma_desconocido_avisa(self):
+        avisos = []
+        with mock.patch.object(entregar, "mandar", avisos.append):
+            self.assertFalse(principal.procesar(CONF, "/nada.json", "abcdefghijk", "/tmp", ["fr", "klingon"],
+                                                registro=lambda *_: None))
+        self.assertIn("klingon", avisos[0])
+
+    def test_tope_de_duracion_tambien_a_mano(self):
+        self.assertIn("90 min", youtube.motivo_no_vale(video(segundos=6000), CONF, a_mano=True))
+        self.assertFalse(youtube.motivo_no_vale(video(segundos=4000), CONF, a_mano=True))

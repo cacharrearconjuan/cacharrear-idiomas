@@ -97,6 +97,8 @@ def motivo_no_vale(v, conf, a_mano=False):
         return "es un Short"
     if v["directo"]:
         return "es un directo"
+    if v["segundos"] > conf.get("max_segundos_a_mano", 5400):   # (ni a mano: no cabría en un trabajo)
+        return f"dura más de {conf.get('max_segundos_a_mano', 5400) // 60} min"
     if v["segundos"] > conf.get("max_segundos", 2700) and not a_mano:
         return f"dura más de {conf.get('max_segundos', 2700) // 60} min (pídelo a mano si lo quieres)"
     return ""

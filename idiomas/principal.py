@@ -1,10 +1,16 @@
 """Orquestación: mirar si hay vídeos nuevos, procesar uno (audio → Whisper → traducciones → doblajes →
 portadas → paquete → Telegram) y el diagnóstico. El estado (rama «estado», pública) solo guarda ids, títulos
 de vídeos públicos y en qué punto va cada uno."""
+import ipaddress
 import json
 import os
 import shutil
+import socket
+import subprocess
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from . import doblar, entregar, fuente, ia, portada, red, traducir, youtube
@@ -63,7 +69,7 @@ def _toca(x, momento):
     r = fecha(x.get("reintentar_en"))
     if x.get("estado") == "procesando":             # un trabajo que murió (tiempo agotado, cancelado…): otra vez
         a = fecha(x.get("actualizado"))
-        return not a or momento - a > timedelta(hours=3)
+        return not a or momento - a >= timedelta(minutes=175)
     return x.get("estado") in ("pendiente", "esperando") and (not r or r <= momento)
 
 
@@ -112,15 +118,44 @@ def _enlace_artefacto():
     return f"{s}/{r}/actions/runs/{i}" if s and r and i else ""
 
 
-def _portada_limpia(url, carpeta):
-    if not str(url or "").startswith(("https://", "http://")):
+def url_segura(url):
+    """¿Se puede bajar algo de aquí? Solo https y a un servidor de internet: nunca de la red de casa, de la tailnet
+    (100.64.0.0/10), de la propia máquina ni de direcciones privadas o reservadas (la portada limpia la escribe una
+    persona a mano: que un enlace raro no sirva para mirar dentro de la red)."""
+    u = urllib.parse.urlsplit(str(url or ""))
+    if u.scheme != "https" or not u.hostname:
+        return False
+    try:
+        ips = {x[4][0] for x in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)}
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    return bool(ips) and all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips)
+
+
+class _SinSaltosRaros(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not url_segura(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirección a un sitio no permitido", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _portada_limpia(url, carpeta, tope=15 * 1024 * 1024):
+    """La miniatura sin texto que pasa Juan a mano → ruta, o "" si no vale (solo imágenes, 15 MB como mucho)."""
+    if not url_segura(url):
         return ""
-    r = red.pedir(url, timeout=60)
-    if not r.ok or len(r.cuerpo) < 5000:
+    try:
+        abrir = urllib.request.build_opener(_SinSaltosRaros)
+        with abrir.open(urllib.request.Request(url, headers={"User-Agent": red.UA}), timeout=60) as r:
+            if not str(r.headers.get("Content-Type") or "").startswith("image/"):
+                return ""
+            datos = r.read(tope + 1)
+    except (urllib.error.URLError, OSError, ValueError):
+        return ""
+    if len(datos) < 5000 or len(datos) > tope:
         return ""
     ruta = os.path.join(carpeta, "limpia_original.img")
     with open(ruta, "wb") as f:
-        f.write(r.cuerpo)
+        f.write(datos)
     return ruta
 
 
@@ -138,7 +173,7 @@ def portadas(conf, yt_id, idiomas, carpeta, salida, limpia_url="", registro=prin
     if limpia:
         fondo = portada.normalizar(limpia, os.path.join(carpeta, "limpia_1280.jpg"), W, H)
     else:
-        fondo = portada.borrar(base, bloques, os.path.join(carpeta, "sin_texto.jpg"))
+        fondo = portada.borrar(base, bloques, os.path.join(carpeta, "sin_texto.png"))
     out = {}
     for c in idiomas:
         try:
@@ -165,8 +200,28 @@ def _fallo(e, yt_id, ruta_estado, motivo, conf, registro):
     registro(f"[procesar] {yt_id}: {x['error']}")
 
 
+def _guardar_ya(e, ruta_estado):
+    """Guarda y, en Actions, sube ya el estado a su rama: si este trabajo muere, la ronda sabe que está en marcha."""
+    guardar(e, ruta_estado)
+    if os.environ.get("GITHUB_ACTIONS") and os.environ.get("GH_TOKEN") and os.path.exists("herramientas/estado.sh"):
+        subprocess.run(["bash", "herramientas/estado.sh", "guardar"], capture_output=True, timeout=600)
+
+
 def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_mano=False, registro=print):
     """Todo el paquete de un vídeo. True si llegó a Telegram."""
+    todos = list(conf["idiomas"])
+    raros = [c for c in (idiomas or []) if c not in conf["idiomas"]]
+    if raros:                                       # mejor avisar que ignorarlos en silencio
+        entregar.mandar(f"🌍 No conozco estos idiomas: {', '.join(raros)}. Los que hay: {', '.join(todos)}.")
+        registro(f"[procesar] idiomas desconocidos: {', '.join(raros)}")
+        return False
+    if not fuente.proxy():
+        # Sin el proxy de casa no se puede bajar nada: ni se cuenta como intento del vídeo
+        registro("[procesar] sin el proxy de casa (Tailscale u omv-yt-proxy): lo dejo para la próxima ronda")
+        if a_mano:
+            entregar.mandar("🌍 El proxy de YouTube de casa no responde: no puedo bajar el vídeo. Pídelo otra vez "
+                            "cuando el OMV y el contenedor estén en marcha.")
+        return False
     e = cargar(ruta_estado)
     acceso = youtube.token_acceso()
     vs = youtube.videos(acceso, [yt_id])
@@ -183,12 +238,15 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                 e["videos"][yt_id].update(estado="descartado", error=motivo, actualizado=iso(ahora()))
             guardar(e, ruta_estado)
         return False
+    x = e["videos"].get(yt_id) or {}
+    if x.get("estado") == "procesando" and not _toca(x, ahora()):
+        registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
+        return False
     x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
     x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()))
     x.pop("reintentar_en", None)
-    guardar(e, ruta_estado)
-    todos = list(conf["idiomas"])
-    idiomas = [c for c in (idiomas or todos) if c in conf["idiomas"]] or todos
+    _guardar_ya(e, ruta_estado)
+    idiomas = [c for c in (idiomas or todos)] or todos
     carpeta = os.path.join(trabajo, "tmp", yt_id)
     salida = os.path.join(trabajo, "salida", yt_id)
     shutil.rmtree(carpeta, ignore_errors=True)
@@ -201,12 +259,16 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         audio = fuente.bajar_audio(yt_id, carpeta)
         wav = fuente.a_wav(audio, os.path.join(carpeta, "original.wav"), conf["audio"]["tasa"])
         frases = fuente.agrupar(fuente.transcribir(audio, carpeta, conf.get("glosario_no_traducir") or [], registro))
-        if sum(len(f["texto"].split()) for f in frases) < 30:
-            raise fuente.FalloFuente("casi no se habla en el vídeo (Whisper no saca voz)")
         registro(f"[procesar] {len(frases)} frases en {time.time() - t0:.0f} s")
     except Exception as ex:  # noqa: BLE001 (cualquier fallo aquí: se reintenta luego, nunca se queda colgado)
         _fallo(e, yt_id, ruta_estado, f"{type(ex).__name__}: {ex}" if not isinstance(
             ex, (fuente.FalloFuente, ia.FalloIA, youtube.FalloYouTube)) else str(ex), conf, registro)
+        return False
+    if sum(len(f["texto"].split()) for f in frases) < 30:
+        # Sin voz (solo música): no tiene sentido reintentarlo 4 veces
+        x.update(estado="descartado", error="casi no se habla en el vídeo", actualizado=iso(ahora()))
+        guardar(e, ruta_estado)
+        entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
         return False
     meta = traducir.metadatos(conf, v["titulo"], v["descripcion"], idiomas, registro)
     for c in idiomas:
@@ -218,15 +280,20 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
             textos[c] = traducir.frases(conf, frases, c, registro)   # (None en las que no salieron)
             with open(os.path.join(salida, f"subtitulos_{c}.srt"), "w", encoding="utf-8") as f:
                 f.write(traducir.srt(frases, textos[c]))
+            sin = sum(1 for t in textos[c] if not t)
+            if sin:
+                avisos.append(f"{conf['idiomas'][c]['nombre']}: {sin} frase(s) sin traducir (van en español en el "
+                              ".srt y sin doblar)")
         except ia.FalloIA as ex:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin subtítulos ({str(ex)[:80]})")
     for c in idiomas:
         if not conf["idiomas"][c].get("doblar") or c not in textos:
             continue
         try:
-            doblar.doblar(frases, textos[c], conf["idiomas"][c]["voz"], wav, os.path.join(carpeta, "voz_" + c),
-                          conf["audio"], os.path.join(salida, f"audio_{c}.m4a"), registro)
+            _, av = doblar.doblar(frases, textos[c], conf["idiomas"][c]["voz"], wav, os.path.join(carpeta, "voz_" + c),
+                                  conf["audio"], os.path.join(salida, f"audio_{c}.m4a"), registro)
             doblados.append(c)
+            avisos += [f"{conf['idiomas'][c]['nombre']}: {a}" for a in av]
         except Exception as ex:  # noqa: BLE001 (un idioma sin voz no tumba los demás)
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin doblaje ({type(ex).__name__}: {red.sin_urls(ex)[:80]})")
     try:
@@ -239,11 +306,23 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
     if not textos:
         _fallo(e, yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
         return False
+    # Antes de entregar nada (y de que el artefacto, que es público, lo suba): ¿sigue siendo público?
+    vs = youtube.videos(youtube.token_acceso(), [yt_id])
+    if not vs or vs[0]["privacidad"] != "public":
+        shutil.rmtree(salida, ignore_errors=True)
+        shutil.rmtree(carpeta, ignore_errors=True)
+        e["videos"].pop(yt_id, None)
+        guardar(e, ruta_estado)
+        registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no entrego nada")
+        return False
     completo, solo_textos, audios = entregar.empaquetar(salida, v, meta, conf, doblados, list(hechas), prompts_txt,
                                                         avisos)
     ok = entregar.enviar(v, meta, completo, solo_textos, audios, conf, _enlace_artefacto(), avisos)
-    x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()), idiomas=sorted(textos),
-             doblados=sorted(doblados), portadas=sorted(hechas))
+    # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
+    x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()),
+             idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
+             doblados=sorted(set(x.get("doblados") or []) | set(doblados)),
+             portadas=sorted(set(x.get("portadas") or []) | set(hechas)))
     if not ok:
         x["error"] = "no llegó a Telegram"
         if int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
@@ -297,7 +376,18 @@ def diagnostico(conf):
         faltan = [x["voz"] for x in conf["idiomas"].values() if x.get("doblar") and x["voz"] not in hay]
         if faltan:
             raise RuntimeError("no existen estas voces: " + ", ".join(faltan))
-        return "voces de " + ", ".join(c for c, x in conf["idiomas"].items() if x.get("doblar"))
+        import tempfile
+        d = tempfile.mkdtemp()
+        try:                                        # y una palabra de verdad, desde la IP de GitHub
+            voz = next(x["voz"] for x in conf["idiomas"].values() if x.get("doblar"))
+            ruta = os.path.join(d, "prueba.mp3")
+            doblar._edge("Bonjour", voz, ruta, 30)
+            if not os.path.exists(ruta) or os.path.getsize(ruta) < 500:
+                raise RuntimeError("edge-tts no devolvió audio")
+            tam = os.path.getsize(ruta)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        return f"voces de {', '.join(c for c, x in conf['idiomas'].items() if x.get('doblar'))}; síntesis real {tam} bytes"
     ok &= _probar("Voces (edge-tts)", voces)
 
     def fuentes():

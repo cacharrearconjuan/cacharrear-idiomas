@@ -6,7 +6,7 @@ from . import ia
 
 NOMBRES = {"en": "English (United States)", "pt-BR": "Brazilian Portuguese", "ar": "Modern Standard Arabic",
            "fr": "French (France)", "zh-CN": "Simplified Chinese (Mainland China)", "hi": "Hindi (Devanagari script)"}
-URL = re.compile(r"https?://[^\s<>\"'«»()（）\[\]{}]+")
+URL = re.compile(r"https?://[^\s<>\"'«»（）\[\]{}]+")
 CAPITULO = re.compile(r"^\s*\(?(\d{1,2}:)?\d{1,2}:\d{2}\)?", re.M)
 
 
@@ -16,7 +16,17 @@ def _glosario(conf):
 
 def _urls(texto):
     """Los enlaces del texto, sin la puntuación que se les pega al final («…/x.», «…/x)», «…/x。»)."""
-    return {u.rstrip(".,;:!?…。，、；：！？") for u in URL.findall(texto or "")}
+    out = set()
+    for u in URL.findall(texto or ""):
+        while True:
+            v = u.rstrip(".,;:!?…。，、；：！？")
+            if v.endswith(")") and v.count(")") > v.count("("):   # «(https://…)»: el paréntesis no es del enlace
+                v = v[:-1]
+            if v == u:
+                break
+            u = v
+        out.add(u)
+    return out
 
 
 def metadatos(conf, titulo, descripcion, idiomas, registro=print):
@@ -45,7 +55,7 @@ def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
     contenido = (f"Target language: {NOMBRES.get(c, c)} ({c})\n\n<titulo>\n" + titulo + "\n</titulo>\n\n<descripcion>\n"
                  + (descripcion or "") + "\n</descripcion>")
     urls = _urls(descripcion)
-    capitulos = len(CAPITULO.findall(descripcion or ""))
+    capitulos = _capitulos(descripcion)
 
     def validar(x):
         t = " ".join(str((x or {}).get("titulo") or "").split())
@@ -56,13 +66,16 @@ def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
             raise ia.FalloIA("descripción vacía")
         if len(desc.strip().encode("utf-8")) > 5000:   # (en chino, hindi o árabe, cada letra son 2-3 bytes)
             raise ia.FalloIA("descripción de más de 5000 bytes")
-        faltan = urls - _urls(desc)
-        if faltan:
-            raise ia.FalloIA(f"a la descripción le faltan {len(faltan)} enlaces")
-        if capitulos and len(CAPITULO.findall(desc)) < capitulos:
-            raise ia.FalloIA("a la descripción le faltan capítulos")
+        if _urls(desc) != urls:                     # ni uno de menos ni uno inventado
+            raise ia.FalloIA(f"enlaces distintos ({len(urls - _urls(desc))} faltan, {len(_urls(desc) - urls)} sobran)")
+        if _capitulos(desc) != capitulos:           # los mismos capítulos, en el mismo orden
+            raise ia.FalloIA("los capítulos no coinciden")
     x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro)
     return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip()}
+
+
+def _capitulos(texto):
+    return [m.group(0).strip("() ") for m in CAPITULO.finditer(texto or "")]
 
 
 def frases(conf, lista, idioma, registro=print):
@@ -73,25 +86,43 @@ def frases(conf, lista, idioma, registro=print):
                "and SHORT enough to be said aloud at a normal pace within those seconds (be concise: French and "
                "Hindi tend to run long). Never translate: " + _glosario(conf) + ". Keep numbers, versions and "
                "button names. Reply only with JSON: {\"frases\": [{\"id\": 1, \"texto\": \"...\"}]}")
-    tam = int(conf["ia"].get("frases_por_tanda", 40))
+    tam = int(conf["ia"].get("frases_por_tanda", 65))
     out = {}
-    for k in range(0, len(lista), tam):
-        tanda = lista[k:k + tam]
-        ids = {f["id"] for f in tanda}
-        contenido = "\n".join(f"[{f['id']}] ({f['fin'] - f['ini']:.1f}s) {f['texto']}" for f in tanda)
 
-        def validar(o, ids=ids):
-            fs = (o or {}).get("frases")
-            if not isinstance(fs, list):
+    def tanda(fs):
+        ids = {f["id"] for f in fs}
+        contenido = "\n".join(f"[{f['id']}] ({f['fin'] - f['ini']:.1f}s) {f['texto']}" for f in fs)
+
+        def validar(o):
+            xs = (o or {}).get("frases")
+            if not isinstance(xs, list):
                 raise ia.FalloIA("sin «frases»")
-            vistos = {int(x.get("id")) for x in fs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
+            vistos = {int(x.get("id")) for x in xs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
                       and str(x.get("texto") or "").strip()}
             if len(ids - vistos) > max(1, len(ids) // 10):
                 raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
-        o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+        try:
+            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+        except ia.FalloIA as ex:
+            # Una tanda que no sale (cortada, JSON roto…) se parte en dos antes de rendirse; una pequeña que aun así
+            # no sale se queda sin traducir (solo esas frases) y el idioma sigue
+            if ia.ESTADO["clave_mal"]:
+                raise
+            if len(fs) > 8:
+                registro(f"[traducir] {idioma}: la tanda de {len(fs)} no salió ({str(ex)[:80]}); la parto en dos")
+                tanda(fs[:len(fs) // 2])
+                tanda(fs[len(fs) // 2:])
+                return
+            registro(f"[traducir] {idioma}: {len(fs)} frases sin traducir ({str(ex)[:80]})")
+            return
         for x in o["frases"]:
-            if isinstance(x, dict) and str(x.get("id", "")).isdigit():
-                out[int(x["id"])] = " ".join(str(x.get("texto") or "").split())
+            t = " ".join(str((x or {}).get("texto") or "").split()) if isinstance(x, dict) else ""
+            if t and str(x.get("id", "")).isdigit():
+                out[int(x["id"])] = t
+    for k in range(0, len(lista), tam):
+        tanda(lista[k:k + tam])
+    if lista and not out:
+        raise ia.FalloIA(f"no salió ninguna frase en {idioma}")
     # Las que se quedaron sin traducir (como mucho 1 de cada 10): None. En el .srt van en español; en el doblaje no
     # se leen con una voz extranjera: se oye a Juan
     return [out.get(f["id"]) or None for f in lista]
@@ -116,6 +147,7 @@ def srt(lista, textos):
         fin = max(fin, f["ini"] + 0.3)
         if k + 1 < len(lista):
             fin = min(fin, lista[k + 1]["ini"] - 0.01)
+        fin = max(fin, f["ini"] + 0.1)                 # nunca un final antes del principio
         n += 1
         bloques.append(f"{n}\n{_t(f['ini'])} --> {_t(fin)}\n{t}\n")
     return "\n".join(bloques)

@@ -3,6 +3,7 @@
   "canal_nombre": "Cacharrear con Juan",
   "min_segundos": 181,
   "max_segundos": 2700,
+  "max_segundos_a_mano": 5400,
   "max_intentos": 4,
   "glosario_no_traducir": [
     "Cacharrear con Juan", "PS5", "PS4", "FPKG", "PKG", "Jailbreak", "Exploit", "Payload", "DNS", "Fire TV",
@@ -22,7 +23,7 @@
     "modelos_texto": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-helium"],
     "modelos_vision": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
     "separacion_s": 5,
-    "frases_por_tanda": 40
+    "frases_por_tanda": 65
   },
   "audio": {
     "tasa": 24000,

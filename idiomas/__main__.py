@@ -61,8 +61,9 @@ def main():
         sys.exit("falta --video (id o enlace de YouTube)")
     idiomas = x.idiomas or (ent.get("idiomas") if x.a_mano else "") or ""
     limpia = x.portada_limpia or (ent.get("portada_limpia") if x.a_mano else "") or ""
-    principal.procesar(conf, x.estado, vid, x.trabajo, [i.strip() for i in idiomas.split(",") if i.strip()] or None,
-                       limpia, a_mano=x.a_mano)
+    ok = principal.procesar(conf, x.estado, vid, x.trabajo,
+                            [i.strip() for i in idiomas.split(",") if i.strip()] or None, limpia, a_mano=x.a_mano)
+    sys.exit(0 if ok else 1)                        # (en rojo en Actions si no llegó el paquete)
 
 
 if __name__ == "__main__":

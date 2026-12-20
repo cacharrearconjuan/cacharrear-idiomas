@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Trae o guarda el estado en la rama «estado». Guarda historial (un commit por cambio) y, si otro
-# trabajo guardó entre medias (p. ej. el de /directo), mezcla los dos con herramientas/mezclar.py.
+# trabajo guardó entre medias (la ronda y un pedido a mano), mezcla los dos con herramientas/mezclar.py.
 #   bash herramientas/estado.sh traer
 #   bash herramientas/estado.sh guardar
 set -euo pipefail

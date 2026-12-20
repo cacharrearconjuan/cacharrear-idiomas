@@ -70,14 +70,19 @@ def _llamar(conf, modelo, mensajes, max_tokens):
     if r.status == 429:
         # Google suele decir la espera en el cuerpo («retryDelay": "37s») más que en Retry-After
         m = re.search(r'retryDelay"?\s*:\s*"?(\d+(?:\.\d+)?)s', r.texto)
-        raise FalloIA("cupo del día agotado (429)" if cupo_diario(r.texto) else "cupo del minuto (429)",
+        # Un modelo con cupo 0 en el nivel gratis («limit: 0»): no hay nada que esperar
+        sin_cupo = re.search(r'(?:"?limit"?|quota_limit_value)"?\s*[:=]\s*"?0\b', r.texto)
+        raise FalloIA("cupo del día agotado (429)" if cupo_diario(r.texto) or sin_cupo else "cupo del minuto (429)",
                       espera=r.cabecera("retry-after") or (m.group(1) if m else None))
     if not r.ok:
         raise FalloIA(f"HTTP {r.status}")
     try:
-        msg = r.json()["choices"][0]["message"]
+        eleccion = r.json()["choices"][0]
+        msg = eleccion["message"]
     except (ValueError, KeyError, IndexError, TypeError):
         raise FalloIA("respuesta con formato raro")
+    if eleccion.get("finish_reason") == "length":
+        raise FalloIA("respuesta cortada (se acabaron los tokens)")
     out = extraer_json(msg.get("content") or "")
     if out is None:
         raise FalloIA("respuesta sin JSON")
@@ -103,8 +108,9 @@ def pedir(conf, sistema, contenido, validar=None, vision=False, max_tokens=8000,
         if falta <= 90:
             registro(f"[ia] todos con el minuto lleno; espero {falta:.0f} s")
             time.sleep(max(0.0, falta))
-            for m in vivos:
-                ESTADO["enfria"].pop(m, None)
+            for m in vivos:                         # (solo los que ya cumplieron su espera)
+                if ESTADO["enfria"].get(m, 0) <= time.time():
+                    ESTADO["enfria"].pop(m, None)
     for m in modelos:
         if m in ESTADO["agotados"] or ESTADO["enfria"].get(m, 0) > time.time():
             continue
@@ -113,19 +119,7 @@ def pedir(conf, sistema, contenido, validar=None, vision=False, max_tokens=8000,
             time.sleep(espera)
         ESTADO["ultima"][m] = time.time()
         try:
-            try:
-                out = _llamar(conf, m, mensajes, max_tokens)
-            except FalloIA as e:
-                if "minuto" not in str(e):
-                    raise
-                s = _espera_429(e.espera, sep)
-                registro(f"[ia] {m}: cupo del minuto lleno; espero {s:.0f} s")
-                time.sleep(s)
-                ESTADO["ultima"][m] = time.time()
-                out = _llamar(conf, m, mensajes, max_tokens)
-            if validar:
-                validar(out)
-            return out
+            return _probar(conf, m, mensajes, max_tokens, validar, sep, modelos, registro)
         except FalloIA as e:
             motivos.append(f"{m}: {e}")
             registro(f"[ia] {m}: {e}")
@@ -137,3 +131,31 @@ def pedir(conf, sistema, contenido, validar=None, vision=False, max_tokens=8000,
             elif "429" in str(e):
                 ESTADO["enfria"][m] = time.time() + 75
     raise FalloIA("; ".join(motivos) or "ningún modelo disponible")
+
+
+def _probar(conf, m, mensajes, max_tokens, validar, sep, modelos, registro):
+    """Una llamada a un modelo, con su reintento tras un 429 del minuto y, si es el último que queda vivo, un
+    reintento corto tras un 503 o un fallo de red."""
+    try:
+        try:
+            out = _llamar(conf, m, mensajes, max_tokens)
+        except FalloIA as e:
+            if "minuto" not in str(e):
+                raise
+            s = _espera_429(e.espera, sep)
+            registro(f"[ia] {m}: cupo del minuto lleno; espero {s:.0f} s")
+            time.sleep(s)
+            ESTADO["ultima"][m] = time.time()
+            out = _llamar(conf, m, mensajes, max_tokens)
+    except FalloIA as e:
+        otros = [x for x in modelos[modelos.index(m) + 1:] if x not in ESTADO["agotados"]
+                 and ESTADO["enfria"].get(x, 0) <= time.time()]
+        if otros or not ("HTTP 503" in str(e) or str(e).startswith("sin respuesta")):
+            raise
+        registro(f"[ia] {m}: {e}; reintento en 15 s (no queda otro modelo)")
+        time.sleep(15)
+        ESTADO["ultima"][m] = time.time()
+        out = _llamar(conf, m, mensajes, max_tokens)
+    if validar:
+        validar(out)
+    return out

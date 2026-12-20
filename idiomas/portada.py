@@ -87,6 +87,8 @@ def detectar(conf, ruta, idiomas, registro=print):
         caja = (int(x0 * W / 1000), int(y0 * H / 1000), int(x1 * W / 1000), int(y1 * H / 1000))
         if caja[2] - caja[0] < 12 or caja[3] - caja[1] < 8:
             continue
+        if (caja[2] - caja[0]) * (caja[3] - caja[1]) > 0.85 * W * H:
+            continue                                # (una «caja» que es casi toda la imagen: borraría la portada)
         bloques.append({"caja": caja, "texto_es": str(b.get("texto_es") or ""),
                         "color": _color(b.get("color_texto"), "#FFFFFF"), "borde": _color(b.get("color_borde"), "#000000"),
                         "mayusculas": bool(b.get("mayusculas")),
@@ -107,7 +109,7 @@ def borrar(ruta, bloques, salida, margen=10):
         cv2.rectangle(mask, (max(0, x0 - m), max(0, y0 - m)), (x1 + m, y1 + m), 255, -1)
     if mask.any():
         img = cv2.inpaint(img, mask, 7, cv2.INPAINT_NS)
-    cv2.imwrite(salida, img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    cv2.imwrite(salida, img)                        # (PNG: sin perder calidad antes de pintar encima)
     return salida
 
 
@@ -167,7 +169,11 @@ def _opciones(texto, idioma):
         # En chino se parte por caracteres (cerca de la mitad, mejor en un espacio si lo hay)
         m = len(texto) // 2
         esp = [i for i, ch in enumerate(texto) if ch == " " and abs(i - m) <= 2]
-        k = esp[0] if esp else m
+
+        def parte_palabra(i):                       # «PS5», «GoldHEN», «4K»: nunca se cortan por la mitad
+            return 0 < i < len(texto) and re.match(r"[A-Za-z0-9]", texto[i - 1]) and re.match(r"[A-Za-z0-9]", texto[i])
+        sitios = sorted((i for i in range(1, len(texto)) if not parte_palabra(i)), key=lambda i: abs(i - m))
+        k = esp[0] if esp else (sitios[0] if sitios else m)
         yield [texto[:k].strip(), texto[k:].strip()]
         return
     pal = texto.split()
@@ -204,9 +210,10 @@ def pintar(base, bloques, idioma, rtl, salida, ancho=1280, alto=720, max_bytes=2
     """La portada en `idioma` (JPG < max_bytes)."""
     with open(base, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
+    tipo = "image/png" if base.lower().endswith(".png") else "image/jpeg"
     partes = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
               f'width="{ancho}" height="{alto}"><image width="{ancho}" height="{alto}" '
-              f'xlink:href="data:image/jpeg;base64,{b64}"/>']
+              f'xlink:href="data:{tipo};base64,{b64}"/>']
     fuente = FUENTES.get(idioma, "Noto Sans")
     for b in bloques:
         texto = b["traducciones"].get(idioma) or ""
