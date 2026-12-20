@@ -1,7 +1,7 @@
 {
  "videos": {
   "qBd27RUu-D4": {
-   "actualizado": "2026-12-20T18:48:21Z",
+   "actualizado": "2026-12-20T18:57:49Z",
    "doblados": [
     "fr",
     "hi",
@@ -15,8 +15,7 @@
     ],
     "titulos": []
    },
-   "error": "no llegó a Telegram",
-   "estado": "procesando",
+   "estado": "hecho",
    "idiomas": [
     "fr",
     "hi",
