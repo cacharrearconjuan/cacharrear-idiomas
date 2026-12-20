@@ -1,7 +1,7 @@
 {
  "videos": {
   "qBd27RUu-D4": {
-   "actualizado": "2026-12-20T19:19:57Z",
+   "actualizado": "2026-12-20T19:24:17Z",
    "doblados": [
     "fr",
     "hi",
@@ -13,9 +13,13 @@
      "hi",
      "zh-CN"
     ],
-    "titulos": []
+    "titulos": [
+     "fr",
+     "hi",
+     "zh-CN"
+    ]
    },
-   "estado": "procesando",
+   "estado": "hecho",
    "idiomas": [
     "fr",
     "hi",
