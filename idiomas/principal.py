@@ -395,6 +395,8 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
     if conf.get("publicar_en_youtube", True):
         hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro)
         avisos += av
+        for a in av:                                # (el vídeo es público: los avisos también van al registro)
+            registro(f"[publicar] aviso: {a}")
         if any("no es público" in a or "no es del canal" in a for a in av):
             shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
             _cambiar(ruta_estado, yt_id, lambda x: False)
@@ -503,6 +505,5 @@ def diagnostico(conf, video_id=""):
         youtube_edicion.token_acceso()              # (solo renueva el acceso y mira el permiso: no escribe nada)
         return "clave de edición válida (youtube.force-ssl)"
     ok &= _probar("YouTube (clave de edición)", edicion)
-    ok &= _probar("Telegram (solo enviar)", lambda: "listo" if entregar.token() and entregar.chat() else (_ for _ in ()).throw(
-        RuntimeError("falta TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID")))
+    ok &= _probar("Telegram (solo enviar)", lambda: f"el bot llega al grupo ({entregar.comprobar_chat()})")
     return ok

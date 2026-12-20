@@ -148,7 +148,13 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
         except (ValueError, AttributeError, IndexError):
             pass
         raise FalloEdicion(f"YouTube no aceptó los títulos ({motivo or r.error or r.status})")
-    _, despues = leer(acceso, yt_id, conf)
+    # Lo que dice YouTube que ha quedado: la respuesta del PUT (volver a leer justo después a veces da lo de antes)
+    try:
+        despues = dict((r.json() or {}).get("localizations") or {})
+    except ValueError:
+        despues = {}
+    if not despues:
+        despues = dict(antes, **nuevos)
     faltan = [k for k in antes if despues.get(k) != antes[k]]
     if faltan:                                      # (no debería pasar nunca: avisar fuerte)
         avisos.append(f"OJO: tras subir, cambiaron traducciones que ya había ({', '.join(faltan)}). Revísalo en Studio")

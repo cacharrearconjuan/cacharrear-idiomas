@@ -79,6 +79,25 @@ def _con_reintentos(hacer, intentos=3):
     return r
 
 
+def _motivo(r):
+    """La explicación de Telegram («chat not found»…), sin nada más (ni token ni ids)."""
+    try:
+        d = str(json.loads(r.cuerpo or b"{}").get("description") or "")
+    except (ValueError, AttributeError):
+        return ""
+    return f": {red.sin_urls(d)[:120]}" if d else ""
+
+
+def comprobar_chat():
+    """Que el bot llega al grupo, sin leer mensajes (getChat, no getUpdates). Devuelve el tipo de chat."""
+    if not (token() and chat()):
+        raise RuntimeError("falta TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID")
+    r = red.pedir(API.format(token=token(), metodo="getChat"), timeout=30, datos={"chat_id": chat()})
+    if not r.ok:
+        raise RuntimeError(f"Telegram no deja llegar al grupo (HTTP {r.status}{_motivo(r)})")
+    return (r.json().get("result") or {}).get("type", "?")
+
+
 def mandar(texto):
     if not (token() and chat()):
         print("[telegram] sin TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID; no se manda el mensaje")
@@ -86,7 +105,7 @@ def mandar(texto):
     r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendMessage"), timeout=30, datos={
         "chat_id": chat(), "text": texto[:4000], "disable_web_page_preview": True}))
     if not r.ok:
-        print(f"[telegram] no se pudo mandar el mensaje (HTTP {r.status})")
+        print(f"[telegram] no se pudo mandar el mensaje (HTTP {r.status}{_motivo(r)})")
     return r.ok
 
 
@@ -105,7 +124,7 @@ def mandar_archivo(ruta, pie=""):
     r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendDocument"), timeout=600, datos=cuerpo,
                                           cabeceras={"Content-Type": "multipart/form-data; boundary=" + limite}))
     if not r.ok:
-        print(f"[telegram] no se pudo mandar {os.path.basename(ruta)} (HTTP {r.status})")
+        print(f"[telegram] no se pudo mandar {os.path.basename(ruta)} (HTTP {r.status}{_motivo(r)})")
     return r.ok
 
 
