@@ -111,6 +111,20 @@ jobs:
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
           python -m idiomas procesar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
+      # El único paso con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
+      # subtítulos, y manda a Telegram solo lo que no tiene API (audio y miniatura por idioma). Ni Gemini, ni
+      # Groq, ni yt-dlp, ni Tailscale ven esta clave
+      - name: Publicar en YouTube y avisar
+        if: steps.toca.outputs.video != ''
+        timeout-minutes: 20
+        env:
+          VIDEO: ${{ steps.toca.outputs.video }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
+          TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m idiomas publicar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
         if: always() && steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
@@ -166,6 +180,7 @@ jobs:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
+          YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}

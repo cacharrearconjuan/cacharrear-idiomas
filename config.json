@@ -5,18 +5,19 @@
   "max_segundos": 2700,
   "max_segundos_a_mano": 5400,
   "max_intentos": 4,
+  "publicar_en_youtube": true,
   "glosario_no_traducir": [
     "Cacharrear con Juan", "PS5", "PS4", "FPKG", "PKG", "Jailbreak", "Exploit", "Payload", "DNS", "Fire TV",
     "Fire Stick", "Windows 11", "Windows", "AtlasOS", "Proxmox", "NAS", "Tailscale", "OMV", "APK", "HDMI",
     "USB", "BIOS", "UEFI", "SSD", "Payload Manager", "Y2JB", "Webkit", "Kstuff", "GoldHEN", "etaHEN"
   ],
   "idiomas": {
-    "en":    {"nombre": "Inglés (EE. UU.)",    "doblar": false, "voz": "en-US-AndrewMultilingualNeural", "rtl": false},
-    "pt-BR": {"nombre": "Portugués (Brasil)",  "doblar": false, "voz": "pt-BR-AntonioNeural",            "rtl": false},
-    "ar":    {"nombre": "Árabe",               "doblar": false, "voz": "ar-SA-HamedNeural",              "rtl": true},
-    "fr":    {"nombre": "Francés",             "doblar": true,  "voz": "fr-FR-HenriNeural",              "rtl": false},
-    "zh-CN": {"nombre": "Chino simplificado",  "doblar": true,  "voz": "zh-CN-YunxiNeural",              "rtl": false},
-    "hi":    {"nombre": "Hindi",               "doblar": true,  "voz": "hi-IN-MadhurNeural",             "rtl": false}
+    "en":    {"nombre": "Inglés (EE. UU.)",   "modo": "solo_portada", "yt": "en",      "doblar": false, "voz": "en-US-AndrewMultilingualNeural", "rtl": false},
+    "pt-BR": {"nombre": "Portugués (Brasil)", "modo": "solo_portada", "yt": "pt-BR",   "doblar": false, "voz": "pt-BR-AntonioNeural",            "rtl": false},
+    "ar":    {"nombre": "Árabe",              "modo": "solo_portada", "yt": "ar",      "doblar": false, "voz": "ar-SA-HamedNeural",              "rtl": true},
+    "fr":    {"nombre": "Francés",            "modo": "completo",     "yt": "fr",      "doblar": true,  "voz": "fr-FR-HenriNeural",              "rtl": false},
+    "zh-CN": {"nombre": "Chino simplificado", "modo": "completo",     "yt": "zh-Hans", "doblar": true,  "voz": "zh-CN-YunxiNeural",              "rtl": false},
+    "hi":    {"nombre": "Hindi",              "modo": "completo",     "yt": "hi",      "doblar": true,  "voz": "hi-IN-MadhurNeural",             "rtl": false}
   },
   "ia": {
     "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",

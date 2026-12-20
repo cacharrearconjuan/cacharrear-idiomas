@@ -1,4 +1,4 @@
-"""python -m idiomas toca | mirar | procesar | diagnostico
+"""python -m idiomas toca | mirar | procesar | publicar | diagnostico
 
 Lo que se escribe a mano al lanzar el workflow (el vídeo, la portada limpia) se lee del evento de GitHub
 (GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público,
@@ -21,7 +21,7 @@ def entradas():
 
 def main():
     a = argparse.ArgumentParser(prog="idiomas")
-    a.add_argument("modo", choices=["toca", "mirar", "procesar", "diagnostico"])
+    a.add_argument("modo", choices=["toca", "mirar", "procesar", "publicar", "diagnostico"])
     a.add_argument("--video", default="")
     a.add_argument("--idiomas", default="")
     a.add_argument("--portada-limpia", default="")
@@ -60,6 +60,9 @@ def main():
     vid = youtube.id_de(x.video)
     if not vid:
         sys.exit("falta --video (id o enlace de YouTube)")
+    if x.modo == "publicar":
+        ok = principal.publicar(conf, x.estado, vid, x.trabajo)
+        sys.exit(0 if ok or ok is None else 1)
     idiomas = x.idiomas or (ent.get("idiomas") if x.a_mano else "") or ""
     limpia = x.portada_limpia or (ent.get("portada_limpia") if x.a_mano else "") or ""
     ok = principal.procesar(conf, x.estado, vid, x.trabajo,

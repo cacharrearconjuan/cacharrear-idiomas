@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import doblar, entregar, fuente, ia, portada, red, traducir, youtube
+from . import youtube_edicion, doblar, entregar, fuente, ia, portada, red, traducir, youtube
 
 
 def cargar_conf(ruta=None):
@@ -67,7 +67,7 @@ def salida_github(clave, valor):
 
 def _toca(x, momento):
     r = fecha(x.get("reintentar_en"))
-    if x.get("estado") == "procesando":             # un trabajo que murió (tiempo agotado, cancelado…): otra vez
+    if x.get("estado") in ("procesando", "preparado"):   # un trabajo que murió (tiempo agotado…): otra vez
         a = fecha(x.get("actualizado"))
         return not a or momento - a >= timedelta(minutes=175)
     return x.get("estado") in ("pendiente", "esperando") and (not r or r <= momento)
@@ -268,7 +268,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                 estado="descartado", error=motivo, actualizado=iso(ahora())))
         return False
     x = e["videos"].get(yt_id) or {}
-    if x.get("estado") == "procesando" and not _toca(x, ahora()):
+    if x.get("estado") in ("procesando", "preparado") and not _toca(x, ahora()):
         registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
         return None
     x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
@@ -305,12 +305,21 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                                                         actualizado=iso(ahora())))
         entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
         return False
-    meta = traducir.metadatos(conf, v["titulo"], v["descripcion"], idiomas, registro)
-    for c in idiomas:
+    # Completos (texto, subtítulos y doblaje) y «solo portada» (los que YouTube ya dobla solo)
+    completos = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") == "completo"]
+    # Títulos: no se traducen los idiomas que ya tienen traducción en YouTube (la suya o una de Juan)
+    try:
+        info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf) or {}
+    except youtube.FalloYouTube:
+        info = {}
+    ya = {youtube_edicion.normal(c) for c in (info.get("localizations") or {})}
+    con_titulo = [c for c in completos if youtube_edicion.normal(conf["idiomas"][c].get("yt") or c) not in ya]
+    meta = traducir.metadatos(conf, v["titulo"], v["descripcion"], con_titulo, registro) if con_titulo else {}
+    for c in con_titulo:
         if c not in meta:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin título ni descripción (Gemini no respondió bien)")
     textos, doblados = {}, []
-    for c in idiomas:
+    for c in completos:
         try:
             textos[c] = traducir.frases(conf, frases, c, registro)   # (None en las que no salieron)
             with open(os.path.join(salida, f"subtitulos_{c}.srt"), "w", encoding="utf-8") as f:
@@ -321,7 +330,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                               ".srt y sin doblar)")
         except ia.FalloIA as ex:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin subtítulos ({str(ex)[:80]})")
-    for c in idiomas:
+    for c in completos:
         if not conf["idiomas"][c].get("doblar") or c not in textos:
             continue
         try:
@@ -338,8 +347,11 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
     except Exception as ex:  # noqa: BLE001 (sin portadas, el resto del paquete vale igual)
         hechas, prompts_txt = {}, ""
         avisos.append(f"Sin portadas ({type(ex).__name__}: {red.sin_urls(ex)[:100]})")
-    if not textos:
+    if completos and not textos:
         _fallo(yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
+        return False
+    if not textos and not hechas:
+        _fallo(yt_id, ruta_estado, "no salió nada (ni subtítulos ni portadas)", conf, registro)
         return False
     # Antes de entregar nada (y de que el artefacto, que es público, lo suba): ¿sigue siendo público?
     vs = youtube.videos(youtube.token_acceso(), [yt_id])
@@ -349,15 +361,52 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         _cambiar(ruta_estado, yt_id, lambda x: False)
         registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no entrego nada")
         return False
-    completo, solo_textos, audios = entregar.empaquetar(salida, v, meta, conf, doblados, list(hechas), prompts_txt,
-                                                        avisos)
-    ok = entregar.enviar(v, meta, completo, solo_textos, audios, conf, _enlace_artefacto(), avisos)
+    entregar.empaquetar(salida, v, meta, conf, doblados, list(hechas), prompts_txt, avisos)
+    # Lo que necesita el paso siguiente («publicar»: sube a YouTube lo que tiene API y manda a Telegram el resto)
+    with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
+        json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": idiomas, "completos": sorted(textos),
+                   "doblados": sorted(doblados), "portadas": sorted(hechas), "avisos": avisos}, f, ensure_ascii=False)
+
     def final(x):
         # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
-        x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()),
+        x.update(estado="preparado", actualizado=iso(ahora()),
                  idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
                  doblados=sorted(set(x.get("doblados") or []) | set(doblados)),
                  portadas=sorted(set(x.get("portadas") or []) | set(hechas)))
+    _cambiar(ruta_estado, yt_id, final)
+    shutil.rmtree(carpeta, ignore_errors=True)
+    registro(f"[procesar] {yt_id}: preparado en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos))}; "
+             f"doblados: {', '.join(doblados) or 'ninguno'}; portadas: {len(hechas)})")
+    return True
+
+
+def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
+    """Paso aparte (es el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
+    subtítulos del paquete que dejó `procesar`, y manda a Telegram solo lo que hay que subir a mano (audio
+    doblado y miniaturas por idioma). True si llegó a Telegram; None si no había nada que publicar."""
+    salida = os.path.join(trabajo, "salida", yt_id)
+    try:
+        with open(os.path.join(salida, "publicar.json"), encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return None
+    avisos = list(info.get("avisos") or [])
+    hecho = {"titulos": [], "subtitulos": []}
+    if conf.get("publicar_en_youtube", True):
+        hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro)
+        avisos += av
+        if any("no es público" in a or "no es del canal" in a for a in av):
+            shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
+            _cambiar(ruta_estado, yt_id, lambda x: False)
+            registro("[publicar] el vídeo ya no es público: no entrego nada")
+            return False
+    ok = entregar.enviar(info, conf, salida, hecho, _enlace_artefacto(), avisos)
+
+    def final(x):
+        pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
+        for k in ("titulos", "subtitulos"):
+            pub[k] = sorted(set(pub.get(k) or []) | set(hecho[k]))
+        x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()))
         if not ok:
             x["error"] = "no llegó a Telegram"
             if int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
@@ -368,9 +417,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
             x.pop("error", None)
             x.pop("reintentar_en", None)
     _cambiar(ruta_estado, yt_id, final)
-    shutil.rmtree(carpeta, ignore_errors=True)
-    registro(f"[procesar] {yt_id}: hecho en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos))}; "
-             f"doblados: {', '.join(doblados) or 'ninguno'}; portadas: {len(hechas)})")
+    registro(f"[publicar] {yt_id}: títulos {', '.join(hecho['titulos']) or 'ninguno'}; subtítulos "
+             f"{', '.join(hecho['subtitulos']) or 'ninguno'}; Telegram {'sí' if ok else 'no'}")
     return ok
 
 
@@ -451,6 +499,12 @@ def diagnostico(conf, video_id=""):
         return (f"{vid}: defaultLanguage={info['default_language'] or '(vacío)'}; "
                 f"defaultAudioLanguage={info['default_audio_language'] or '(vacío)'}; localizations: {cods}")
     ok &= _probar("YouTube (localizations, solo lectura)", localizaciones)
+    def edicion():
+        if not youtube_edicion.credenciales():
+            raise RuntimeError("falta YT_REFRESH_TOKEN_IDIOMAS: títulos y subtítulos no se subirán solos")
+        youtube_edicion.token_acceso()              # (solo renueva el acceso y mira el permiso: no escribe nada)
+        return "clave de edición válida (youtube.force-ssl)"
+    ok &= _probar("YouTube (clave de edición)", edicion)
     ok &= _probar("Telegram (solo enviar)", lambda: "listo" if entregar.token() and entregar.chat() else (_ for _ in ()).throw(
         RuntimeError("falta TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID")))
     return ok

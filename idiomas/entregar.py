@@ -23,11 +23,13 @@ def leeme(v, metadatos, conf, doblados, portadas, avisos=()):
     nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
     out = [f"Paquete de idiomas — «{v['titulo']}» (https://youtu.be/{v['id']})", "",
            f"Súbelo en YouTube Studio → este vídeo → Idiomas: https://studio.youtube.com/video/{v['id']}/translations",
-           "", "Por cada idioma: «Añadir idioma» y luego",
+           "", "Los títulos, las descripciones y los subtítulos se suben solos a YouTube. Si alguno no se pudo",
+           "(lo dice el mensaje de Telegram), por cada idioma: «Añadir idioma» y luego",
            "  · Título y descripción: copia los de abajo.",
            "  · Subtítulos: «Subir archivo» → subtitulos_<idioma>.srt (con tiempos).",
-           "  · Doblaje (solo los que llevan audio): «Añadir audio» → audio_<idioma>.m4a.",
-           "  · Miniatura: si Studio deja miniatura por idioma, portada_<idioma>.jpg.", ""]
+           "A mano siempre (YouTube no deja subirlos de otra forma):",
+           "  · Audio: «Añadir» → audio_<idioma>.m4a.",
+           "  · Miniatura: «Añadir» → portada_<idioma>.jpg.", ""]
     if avisos:
         out += ["Avisos:"] + [f"  · {a}" for a in avisos] + [""]
     for c, m in metadatos.items():
@@ -107,24 +109,62 @@ def mandar_archivo(ruta, pie=""):
     return r.ok
 
 
-def enviar(v, metadatos, completo, textos, audios, conf, enlace_artefacto="", avisos=()):
-    """Resumen + ZIP (si cabe en Telegram, el completo; si no, el de textos y cada audio aparte)."""
+def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
+    """A Telegram, lo mínimo: qué se ha subido solo a YouTube y lo que falta a mano (audio doblado y miniatura de
+    cada idioma, que no tienen API), en un ZIP pequeño con las portadas y cada audio aparte."""
+    nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
+    studio = f"https://studio.youtube.com/video/{info['id']}/translations"
     tope = float(conf.get("telegram_max_mb", 48)) * 1024 * 1024
-    lineas = [f"🌍 🔧 Idiomas listos — «{v['titulo']}»"]
+    audios = [c for c in info.get("doblados") or [] if os.path.exists(os.path.join(salida, f"audio_{c}.m4a"))]
+    portadas = [c for c in info.get("portadas") or [] if os.path.exists(os.path.join(salida, f"portada_{c}.jpg"))]
+    completos = info.get("completos") or []
+    lineas = [f"🌍 🔧 Idiomas de «{info['titulo']}»"]
     if enlace_artefacto:                            # (lo primero: si algún archivo no llega, está ahí)
-        lineas += [f"Todo el paquete (7 días): {enlace_artefacto}"]
-    lineas += [f"Súbelos en Studio → Idiomas: https://studio.youtube.com/video/{v['id']}/translations", ""]
-    lineas += [f"{c}: {m['titulo']}" for c, m in metadatos.items()]
+        lineas.append(f"Todo el paquete (7 días): {enlace_artefacto}")
+    if hecho.get("titulos") or hecho.get("subtitulos"):
+        lineas += ["", "✅ Ya subido solo a YouTube:"]
+        if hecho.get("titulos"):
+            lineas.append("  · Títulos y descripciones: " + ", ".join(nombres[c] for c in hecho["titulos"]))
+        if hecho.get("subtitulos"):
+            lineas.append("  · Subtítulos: " + ", ".join(nombres[c] for c in hecho["subtitulos"]))
+    # Texto que no se pudo subir solo: va en el ZIP para hacerlo a mano
+    sin_sub = [c for c in completos if c not in (hecho.get("subtitulos") or [])
+               and os.path.exists(os.path.join(salida, f"subtitulos_{c}.srt"))]
+    a_mano = []
+    for c in completos:
+        partes = []
+        if c in audios:
+            partes.append(f"Audio → audio_{c}.m4a")
+        if c in portadas:
+            partes.append(f"Miniatura → portada_{c}.jpg")
+        if c in sin_sub:
+            partes.append(f"Subtítulos → subtitulos_{c}.srt")
+        if partes:
+            a_mano.append(f"  · {nombres[c]}: «Añadir idioma» → " + " · ".join(partes) + " → Publicar")
+    for c in info.get("idiomas") or []:
+        if c not in completos and c in portadas:     # (YouTube ya lo dobla: solo falta su miniatura)
+            a_mano.append(f"  · {nombres[c]}: ábrelo → Miniatura → portada_{c}.jpg → Actualizar")
+    if a_mano:
+        lineas += ["", f"👉 Te toca en Studio → Idiomas: {studio}"] + a_mano
+    else:
+        lineas += ["", "Nada que subir a mano."]
     if avisos:
         lineas += [""] + [f"⚠️ {a}" for a in avisos]
     ok = mandar("\n".join(lineas))
-    if os.path.getsize(completo) <= tope:
-        return mandar_archivo(completo, "Paquete completo: abre LEEME_SUBIR.txt") and ok
-    ok &= mandar_archivo(textos, "Textos, subtítulos y portadas (los audios van aparte)")
-    for a in audios:
+    # El ZIP pequeño: portadas y, si hizo falta, los .srt y el LEEME con los títulos
+    archivos = [f"portada_{c}.jpg" for c in portadas] + [f"subtitulos_{c}.srt" for c in sin_sub]
+    if [c for c in completos if c not in (hecho.get("titulos") or [])]:
+        archivos += [x for x in ("LEEME_SUBIR.txt",) if os.path.exists(os.path.join(salida, x))]
+    if archivos:
+        zipr = os.path.join(os.path.dirname(salida.rstrip("/")), f"a_mano_{info['id']}.zip")
+        with zipfile.ZipFile(zipr, "w", zipfile.ZIP_DEFLATED) as z:
+            for x in archivos:
+                z.write(os.path.join(salida, x), x)
+        ok &= mandar_archivo(zipr, "Miniaturas por idioma" + (" y lo que no se pudo subir solo" if sin_sub else ""))
+    for c in audios:
+        a = os.path.join(salida, f"audio_{c}.m4a")
         if os.path.getsize(a) <= tope:
-            ok &= mandar_archivo(a, os.path.basename(a))
+            ok &= mandar_archivo(a, f"Audio {nombres[c]}")
         else:
-            mandar(f"⚠️ {os.path.basename(a)} pesa más de {tope / 1048576:.0f} MB: bájalo del enlace de GitHub.")
-            ok = False
+            mandar(f"⚠️ audio_{c}.m4a pesa más de {tope / 1048576:.0f} MB: bájalo del enlace de GitHub.")
     return ok

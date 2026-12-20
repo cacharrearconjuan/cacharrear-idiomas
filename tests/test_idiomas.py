@@ -424,14 +424,39 @@ class TestPaqueteEntero(ConRed):
         import cv2
         mini = np.full((720, 1280, 3), 90, np.uint8)
         ok_, buf = cv2.imencode(".jpg", mini)
+        locs = {"en": {"title": "Auto title", "description": "auto"}}   # (lo que puso el doblaje de YouTube)
         item = {"id": "abcdefghijk", "snippet": {"title": "Truco PS5", "description": "https://x.y/z", "channelId":
-                CONF["canal_id"], "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z"},
-                "status": {"privacyStatus": "public"}, "contentDetails": {"duration": "PT10M"}}
+                CONF["canal_id"], "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z",
+                "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "public"},
+                "contentDetails": {"duration": "PT10M"}, "localizations": locs}
         self.rutas["oauth2"] = resp(200, {"access_token": "t"})
-        self.rutas["/videos?"] = resp(200, {"items": [item]})
+        puts, subidas = [], []
+
+        def videos_(url, cab, datos, metodo):
+            if metodo == "PUT":
+                puts.append(json.loads(datos))
+                locs.update(json.loads(datos)["localizations"])
+                return resp(200, {"id": "abcdefghijk"})
+            return resp(200, {"items": [item]})
+        self.rutas["/videos?"] = videos_
+
+        def captions_(url, cab, datos, metodo):
+            if metodo == "POST":
+                meta = json.loads(datos.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
+                subidas.append(meta["snippet"]["language"])
+                return resp(200, {"id": "c"})
+            return resp(200, {"items": [{"snippet": {"language": "es", "trackKind": "asr"}}]})
+        self.rutas["/captions?"] = captions_
         self.rutas["i.ytimg.com"] = resp(200, buf.tobytes() + b"0" * 6000)
         enviados = []
-        self.rutas["api.telegram.org"] = lambda u, c, dat, m: enviados.append(u.rsplit("/", 1)[-1]) or resp(200, {"ok": True})
+        textos_tg = []
+
+        def tg(u, c, dat, m):
+            enviados.append(u.rsplit("/", 1)[-1])
+            if u.endswith("sendMessage"):
+                textos_tg.append(json.loads(dat)["text"])
+            return resp(200, {"ok": True})
+        self.rutas["api.telegram.org"] = tg
 
         def g(url, cab, datos, metodo):
             m = json.loads(datos)
@@ -461,22 +486,37 @@ class TestPaqueteEntero(ConRed):
         finally:
             doblar.TTS = None
         self.assertTrue(ok)
+        self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["estado"], "preparado")
+        self.assertEqual(enviados, [])                         # procesar ya no manda nada: lo hace publicar
         z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
         nombres = set(z.namelist())
+        completos = {"fr", "zh-CN", "hi"}
         self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json", "prompts_portadas.txt",
                          "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
-        self.assertEqual({x for x in nombres if x.endswith(".srt")}, {f"subtitulos_{c}.srt" for c in CONF["idiomas"]})
-        self.assertNotIn("audio_en.m4a", nombres)               # inglés ya lo dobla YouTube
-        self.assertTrue({x for x in nombres if x.startswith("portada_")})
-        self.assertEqual(enviados[0], "sendMessage")
-        self.assertIn("sendDocument", enviados)
-        self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
-        self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["estado"], "hecho")
+        self.assertEqual({x for x in nombres if x.endswith(".srt")}, {f"subtitulos_{c}.srt" for c in completos})
+        self.assertNotIn("audio_en.m4a", nombres)               # inglés, portugués y árabe: YouTube ya los dobla
+        self.assertEqual({x for x in nombres if x.startswith("portada_")}, {f"portada_{c}.jpg" for c in CONF["idiomas"]})
         meta = json.loads(z.read("titulos_y_descripciones.json"))
-        leeme = z.read("LEEME_SUBIR.txt").decode()
-        for c in CONF["idiomas"]:                               # los 6 títulos, cada uno en su idioma
-            self.assertIn("Title " + c, json.dumps(meta, ensure_ascii=False))
-            self.assertIn("Title " + c, leeme)
+        self.assertEqual(set(meta), completos)                  # (en ya tenía título en YouTube)
+        # Publicar: con la clave de edición
+        env2 = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_IDIOMAS": "e",
+                "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1"}
+        with mock.patch.dict(os.environ, env2):
+            self.assertTrue(principal.publicar(CONF, ruta, "abcdefghijk", os.path.join(d, "trabajo"),
+                                               registro=lambda *_: None))
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(set(puts[0]), {"id", "localizations"})
+        self.assertEqual(puts[0]["localizations"]["en"], {"title": "Auto title", "description": "auto"})   # intacto
+        self.assertEqual(set(puts[0]["localizations"]), {"en", "fr", "zh-Hans", "hi"})
+        self.assertEqual(sorted(subidas), ["fr", "hi", "zh-Hans"])
+        self.assertEqual(enviados[0], "sendMessage")
+        self.assertEqual(enviados.count("sendDocument"), 4)    # ZIP de miniaturas + 3 audios
+        self.assertIn("Ya subido solo a YouTube", textos_tg[0])
+        self.assertIn("Te toca en Studio", textos_tg[0])
+        self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
+        x = principal.cargar(ruta)["videos"]["abcdefghijk"]
+        self.assertEqual(x["estado"], "hecho")
+        self.assertEqual(x["en_youtube"], {"titulos": ["fr", "hi", "zh-CN"], "subtitulos": ["fr", "hi", "zh-CN"]})
         shutil.rmtree(d, ignore_errors=True)
 
     def test_sin_proxy_no_gasta_intento(self):
@@ -738,3 +778,89 @@ class TestAuditoria2(ConRed):
         self.assertIsNone(youtube.localizaciones("t", "abcdefghijk", CONF))
         self.rutas["/videos?"] = item("UCotro", "public")
         self.assertIsNone(youtube.localizaciones("t", "abcdefghijk", CONF))
+
+
+class TestEdicionYouTube(ConRed):
+    """La clave que puede editar: solo lo que está en la lista blanca, y sin tocar lo que ya había."""
+    from idiomas import youtube_edicion as ye
+
+    def test_lista_blanca(self):
+        ye, i = self.ye, "abcdefghijk"
+        self.assertTrue(ye._permitida("GET", f"{ye.API}/videos?part=snippet,status,localizations&id={i}", i))
+        self.assertTrue(ye._permitida("PUT", f"{ye.API}/videos?part=localizations", i))
+        self.assertTrue(ye._permitida("POST", f"{ye.SUBIR}/captions?part=snippet&uploadType=multipart", i))
+        for metodo, url in (("DELETE", f"{ye.API}/videos?id={i}"), ("PUT", f"{ye.API}/videos?part=snippet"),
+                            ("PUT", f"{ye.API}/videos?part=localizations,status"),
+                            ("PUT", f"{ye.API}/captions?part=snippet"), ("DELETE", f"{ye.API}/captions?id=x"),
+                            ("GET", f"{ye.API}/videos?part=snippet,status,localizations&id=otrovideo01"),
+                            ("POST", f"{ye.API}/thumbnails/set?videoId={i}"),
+                            ("PUT", f"{ye.API}/videos?part=localizations&part=snippet")):
+            self.assertFalse(ye._permitida(metodo, url, i), (metodo, url))
+        with self.assertRaises(ye.FalloEdicion):
+            ye._pedir("t", "DELETE", f"{ye.API}/videos?id={i}", i)
+        self.assertFalse(self.pedidos)                           # ni llegó a salir
+
+    def test_codigos_de_idioma(self):
+        n = self.ye.normal
+        self.assertEqual(n("zh-CN"), n("zh-Hans"))
+        self.assertNotEqual(n("zh-Hans"), n("zh-TW"))
+        self.assertEqual(n("en-US"), "en")
+        self.assertEqual(n("pt-BR"), "pt")
+
+    def _video(self, locs, default="es-ES", canal=None, priv="public"):
+        return resp(200, {"items": [{"id": "abcdefghijk", "snippet": {"channelId": canal or CONF["canal_id"],
+                                                                      "defaultLanguage": default},
+                                     "status": {"privacyStatus": priv}, "localizations": locs}]})
+
+    def test_no_toca_lo_que_ya_hay_ni_idiomas_solo_portada(self):
+        locs = {"en-US": {"title": "A", "description": "B"}, "zh-CN": {"title": "Ya", "description": "x"}}
+        puts = []
+
+        def v(url, cab, datos, metodo):
+            if metodo == "PUT":
+                puts.append(json.loads(datos))
+                return resp(200, {})
+            return self._video(locs)
+        self.rutas["/videos?"] = v
+        meta = {c: {"titulo": "T " + c, "descripcion": "D"} for c in ("fr", "zh-CN", "en", "hi")}
+        puestos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
+        self.assertEqual(set(puts[0]["localizations"]), {"en-US", "zh-CN", "fr", "hi"})   # ni en (solo portada) ni zh
+        self.assertEqual(puts[0]["localizations"]["zh-CN"], {"title": "Ya", "description": "x"})
+
+    def test_sin_idioma_por_defecto_no_escribe(self):
+        self.rutas["/videos?"] = self._video({}, default="")
+        puestos, avisos = self.ye.publicar_titulos("t", "abcdefghijk", CONF, {"fr": {"titulo": "T", "descripcion": ""}},
+                                                   lambda *_: None)
+        self.assertEqual(puestos, [])
+        self.assertIn("idioma del título", avisos[0])
+        self.assertFalse([p for p in self.pedidos if p[1]])     # ningún PUT
+
+    def test_no_escribe_en_videos_ajenos_o_no_publicos(self):
+        for r in (self._video({}, canal="UCotro"), self._video({}, priv="unlisted")):
+            self.rutas["/videos?"] = r
+            with self.assertRaises(self.ye.FalloEdicion):
+                self.ye.publicar_titulos("t", "abcdefghijk", CONF, {"fr": {"titulo": "T", "descripcion": ""}})
+
+    def test_subtitulo_con_corte_de_red_mira_antes_de_repetir(self):
+        posts, listas = [], [0]
+        srt = os.path.join(tempfile.mkdtemp(), "s.srt")
+        with open(srt, "w") as f:
+            f.write("1\n00:00:00,000 --> 00:00:01,000\nhola\n")
+
+        def c(url, cab, datos, metodo):
+            if metodo == "POST":
+                posts.append(1)
+                return resp(0)                                  # se cortó: ¿entró o no?
+            listas[0] += 1
+            items = [{"snippet": {"language": "fr", "trackKind": "standard"}}] if posts else []
+            return resp(200, {"items": items})
+        self.rutas["/captions?"] = c
+        self.assertTrue(self.ye.publicar_subtitulo("t", "abcdefghijk", "fr", srt, registro=lambda *_: None))
+        self.assertEqual(len(posts), 1)                         # entró: no se repite
+        self.assertEqual(listas[0], 2)
+
+    def test_no_sube_si_ya_hay_pista_propia(self):
+        self.rutas["/captions?"] = lambda u, c, d, m: resp(200, {"items": [{"snippet": {"language": "hi",
+                                                                                        "trackKind": "standard"}}]})
+        self.assertTrue(self.ye.publicar_subtitulo("t", "abcdefghijk", "hi", "/no/existe.srt"))
+        self.assertFalse([p for p in self.pedidos if "upload" in p[0]])

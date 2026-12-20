@@ -1,6 +1,6 @@
 """YouTube, solo lectura (youtube.readonly), con la clave del canal principal (YT_REFRESH_TOKEN_PRINCIPAL).
 
-Este proyecto nunca sube ni edita nada en YouTube: deja el paquete listo para subirlo en YouTube Studio.
+Lo que se sube (títulos, descripciones y subtítulos) va aparte, en youtube_edicion.py, con otra clave.
 """
 import os
 import re

@@ -1,17 +1,21 @@
 # cacharrear-idiomas
 
-Saca el paquete de idiomas de cada vídeo largo nuevo de **Cacharrear con Juan**: doblaje, subtítulos `.srt`,
-títulos y descripciones traducidos y portadas con el texto en cada idioma, listo para arrastrarlo en
-**YouTube Studio → Idiomas**. Coste: 0 €.
+Pone en varios idiomas cada vídeo largo nuevo de **Cacharrear con Juan**, lo más automático que deja YouTube.
+Coste: 0 €.
 
-YouTube ya dobla solo el canal al inglés, al portugués (Brasil) y al árabe. Por eso:
+YouTube ya dobla solo el canal al inglés, al portugués (Brasil) y al árabe (audio, subtítulos, título y
+descripción). Indonesio y ruso también los intenta: se le dejan a él. Por eso:
 
-| Idioma | Título y descripción | Subtítulos `.srt` | Portada | Audio doblado |
+| Idioma | Título y descripción | Subtítulos | Audio doblado | Miniatura traducida |
 |---|---|---|---|---|
-| Inglés (EE. UU.), portugués (Brasil), árabe | ✅ | ✅ | ✅ | — (lo hace YouTube) |
-| Francés, chino simplificado, hindi | ✅ | ✅ | ✅ | ✅ |
+| Francés, chino simplificado, hindi | ✅ se sube solo | ✅ se sube solo | 📨 Telegram, a mano | 📨 Telegram, a mano |
+| Inglés, portugués (Brasil), árabe | (YouTube) | (YouTube) | (YouTube) | 📨 Telegram, a mano |
 
-Si YouTube empieza a doblar alguno más, se quita con `"doblar": false` en `config.json`.
+El audio doblado y las miniaturas por idioma **no tienen API**: YouTube solo deja subirlos en Studio. Llegan a
+Telegram listos, con los pasos exactos (un ZIP pequeño con las miniaturas y cada audio aparte).
+
+Se cambia por idioma en `config.json`: `"modo": "completo"` o `"solo_portada"`, y `"yt"` con el código que usa
+YouTube (`zh-Hans` para el chino simplificado).
 
 ## Cómo funciona
 
@@ -36,21 +40,24 @@ Si YouTube empieza a doblar alguno más, se quita con `"doblar": false` en `conf
    justo para su sitio. Si pasas una **miniatura sin texto** (`portada_limpia`), queda mucho mejor. Los modelos
    de imagen de Google no están gratis por API: para la que no te guste, `prompts_portadas.txt` trae un prompt
    para rehacerla en la app de Gemini.
-6. **Entrega**: un ZIP con `LEEME_SUBIR.txt` (títulos y descripciones para copiar y los pasos), los `.srt`, las
-   portadas y los audios. Llega al grupo de Telegram con el bot de órdenes, **solo enviando** (aquí nunca se leen
-   mensajes: eso lo hace directo-a-shorts). Si pasa de 48 MB, llegan los textos en un ZIP y cada audio aparte. El
-   paquete queda también 7 días en la ejecución de GitHub.
-
-Este repo **nunca sube ni cambia nada en YouTube**: la API no tiene forma de subir pistas de audio, y cambiar
-títulos, subtítulos o miniaturas pediría el permiso de editar, que no se da.
+6. **Publicar** (paso aparte, el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
+   subtítulos de francés, chino e hindi. Blindajes: solo cuatro peticiones permitidas y siempre sobre ese vídeo
+   (nunca borrar, nunca tocar el título original, la privacidad ni otra cosa); antes de escribir, comprueba que
+   el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas y
+   no se pisan; no sube subtítulos de un idioma que ya los tiene.
+7. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (audio y
+   miniatura de cada idioma), con el enlace a Studio. El paquete entero queda 7 días en la ejecución de GitHub.
 
 ## Secretos (Settings → Secrets and variables → Actions)
 
-Son los mismos que ya tiene directo-a-shorts; GitHub no deja copiarlos entre repos, así que hay que pegarlos:
+Los cuatro de YouTube los saca `herramientas/Autorizar YouTube idiomas.bat` en Windows (dos autorizaciones con
+la cuenta del canal: una para ver y otra para editar) y te los va dejando de uno en uno en el portapapeles.
+El resto son los mismos que ya tiene directo-a-shorts; GitHub no deja copiarlos entre repos:
 
 | Secreto | Para qué |
 |---|---|
 | `YT_CLIENT_ID`, `YT_CLIENT_SECRET`, `YT_REFRESH_TOKEN_PRINCIPAL` | Leer el canal (solo lectura) |
+| `YT_REFRESH_TOKEN_IDIOMAS` | Subir títulos, descripciones y subtítulos (`youtube.force-ssl`; solo en el paso «Publicar») |
 | `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | Entrar en la tailnet para usar el proxy de casa |
 | `GEMINI_API_KEY` | Traducciones y portadas |
 | `GROQ_API_KEY` | Whisper |
