@@ -899,3 +899,20 @@ class TestSegundaPasada(unittest.TestCase):
             doblar.TTS = None
         self.assertTrue(all(rutas))
         self.assertEqual(veces["frase 3"], 4)
+
+
+class TestMensajeTelegram(unittest.TestCase):
+    def test_titulos_que_ya_estaban_cuentan_y_se_abre_el_idioma(self):
+        d = tempfile.mkdtemp()
+        for c in ("fr", "en"):
+            open(os.path.join(d, f"portada_{c}.jpg"), "wb").write(b"x")
+        open(os.path.join(d, "audio_fr.m4a"), "wb").write(b"x")
+        textos = []
+        with mock.patch.object(entregar, "mandar", lambda t: textos.append(t) or True), \
+                mock.patch.object(entregar, "mandar_archivo", lambda *a: True):
+            entregar.enviar({"id": "abcdefghijk", "titulo": "T", "idiomas": ["fr", "en"], "completos": ["fr"],
+                             "doblados": ["fr"], "portadas": ["fr", "en"]}, CONF, d,
+                            {"titulos": ["fr"], "subtitulos": ["fr"]})
+        self.assertIn("Títulos y descripciones: Francés", textos[0])
+        self.assertIn("Francés: ábrelo (ya está en la lista)", textos[0])
+        self.assertNotIn("Añadir idioma", textos[0])

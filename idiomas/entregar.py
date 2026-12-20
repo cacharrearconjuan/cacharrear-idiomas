@@ -159,7 +159,9 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
         if c in sin_sub:
             partes.append(f"Subtítulos → subtitulos_{c}.srt")
         if partes:
-            a_mano.append(f"  · {nombres[c]}: «Añadir idioma» → " + " · ".join(partes) + " → Publicar")
+            ya = c in (hecho.get("titulos") or []) or c in (hecho.get("subtitulos") or [])
+            entrar = "ábrelo (ya está en la lista)" if ya else "«Añadir idioma»"
+            a_mano.append(f"  · {nombres[c]}: {entrar} → " + " · ".join(partes) + " → Publicar")
     for c in info.get("idiomas") or []:
         if c not in completos and c in portadas:     # (YouTube ya lo dobla: solo falta su miniatura)
             a_mano.append(f"  · {nombres[c]}: ábrelo → Miniatura → portada_{c}.jpg → Actualizar")

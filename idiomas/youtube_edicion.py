@@ -117,6 +117,8 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
         return [], ["el vídeo no tiene idioma del título puesto: en Studio → Detalles → Idioma del título y la "
                     "descripción → Español (España), y pídelo otra vez a mano (títulos sin subir)"]
     hay = {normal(c) for c in antes}
+    ya_estaban = [c for c, x in conf["idiomas"].items() if c in metadatos and x.get("modo") == "completo"
+                  and normal(x.get("yt") or c) in hay]
     nuevos, avisos = {}, []
     for c, m in metadatos.items():
         x = conf["idiomas"].get(c) or {}
@@ -126,12 +128,14 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
         if normal(yt) in hay or normal(yt) == original:
             continue
         t, d = " ".join(str(m.get("titulo") or "").split()), str(m.get("descripcion") or "").strip()
-        if not t or len(t) > 100 or len(d.encode("utf-8")) > 5000:
+        if not t:                                   # (sin traducción: ya lo avisó procesar)
+            continue
+        if len(t) > 100 or len(d.encode("utf-8")) > 5000:
             avisos.append(f"{x.get('nombre', c)}: título o descripción no válidos para YouTube (sin subir)")
             continue
         nuevos[yt] = {"title": t, "description": d}
     if not nuevos:
-        return [], avisos
+        return ya_estaban, avisos
     cuerpo = {"id": yt_id, "localizations": dict(antes, **nuevos)}
     # Inmutabilidad: todo lo que ya había va tal cual; solo se suman claves nuevas
     if set(cuerpo) != {"id", "localizations"} or cuerpo["id"] != yt_id:
@@ -161,7 +165,7 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print):
     ya = {normal(k) for k in despues}
     puestos = [c for c, x in conf["idiomas"].items() if (x.get("yt") or c) in nuevos and normal(x.get("yt") or c) in ya]
     registro(f"[youtube] títulos y descripciones subidos: {', '.join(puestos) or 'ninguno'}")
-    return puestos, avisos
+    return ya_estaban + puestos, avisos
 
 
 def _pistas(acceso, yt_id):
@@ -219,6 +223,8 @@ def publicar(conf, yt_id, salida, idiomas, registro=print):
         if os.path.exists(ruta):
             with open(ruta, encoding="utf-8") as f:
                 meta = {c: m for c, m in json.load(f).items() if c in idiomas}
+        for c in idiomas:                           # (sin texto nuevo porque ya lo tenía: también se comprueba)
+            meta.setdefault(c, {})
         try:
             hecho["titulos"], av = publicar_titulos(acceso, yt_id, conf, meta, registro)
             avisos += av
