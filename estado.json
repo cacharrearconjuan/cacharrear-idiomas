@@ -33,8 +33,7 @@
      "zh-CN"
     ]
    },
-   "error": "ERROR: [youtube] qBd27RUu-D4: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  github.com/…  for how to manua",
-   "estado": "error",
+   "estado": "hecho",
    "idiomas": [
     "fr",
     "hi",
@@ -42,7 +41,7 @@
     "ru",
     "zh-CN"
    ],
-   "intentos": 5,
+   "intentos": 0,
    "portadas": [
     "ar",
     "en",
