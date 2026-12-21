@@ -14,7 +14,6 @@ import subprocess
 from . import red
 
 GROQ_AUDIO = "https://api.groq.com/openai/v1/audio/transcriptions"
-MINIATURAS = ("maxresdefault", "sddefault", "hqdefault")
 INVENTADAS = re.compile(r"amara\.org|subt[ií]tulos (?:realizados|hechos|por) |subtitulado por|^\W*$", re.I)
 
 
@@ -57,18 +56,6 @@ def a_wav(entrada, salida, tasa=24000):
     if p.returncode or not os.path.exists(salida):
         raise FalloFuente("ffmpeg no pudo pasar el audio a WAV: " + (p.stderr or "")[-160:])
     return salida
-
-
-def miniatura(yt_id, carpeta):
-    """La miniatura del vídeo (i.ytimg.com, imagen pública) → ruta, o "" si no hay."""
-    for nombre in MINIATURAS:
-        r = red.pedir(f"https://i.ytimg.com/vi/{yt_id}/{nombre}.jpg", timeout=30)
-        if r.ok and len(r.cuerpo) > 5000:           # (la «no hay» de YouTube es una imagen gris diminuta)
-            ruta = os.path.join(carpeta, "miniatura.jpg")
-            with open(ruta, "wb") as f:
-                f.write(r.cuerpo)
-            return ruta
-    return ""
 
 
 def _multipart(campos, archivo):

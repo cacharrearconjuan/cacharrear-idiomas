@@ -16,10 +16,6 @@ on:
         description: "Procesar: solo estos idiomas (p. ej. fr,zh-CN,hi); vacío = todos los de config.json"
         required: false
         default: ""
-      portada_limpia:
-        description: "Procesar: enlace a la miniatura SIN texto (opcional; queda mucho mejor)"
-        required: false
-        default: ""
   schedule:
     - cron: "23 */3 * * *"   # cada 3 h mira si hay un vídeo largo nuevo
 
@@ -55,7 +51,7 @@ jobs:
       - name: Librerías de Python
         timeout-minutes: 10
         run: python -m pip install -q -r requirements.txt
-      # Lo escrito a mano (vídeo, idiomas, portada limpia) lo lee Python del evento, no del env: Actions enseña el
+      # Lo escrito a mano (vídeo, idiomas) lo lee Python del evento, no del env: Actions enseña el
       # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal
       - name: Qué vídeo toca
         id: toca
@@ -89,11 +85,11 @@ jobs:
           else
             echo "el proxy no responde"
           fi
-      - name: Instalar ffmpeg, rsvg-convert y las fuentes Noto
+      - name: Instalar ffmpeg
         if: steps.toca.outputs.video != '' && env.YT_PROXY != ''
         timeout-minutes: 20
         run: bash herramientas/instalar.sh
-      - name: Doblaje, subtítulos, títulos y portadas
+      - name: Español, títulos, subtítulos y doblaje
         if: steps.toca.outputs.video != ''
         timeout-minutes: 140
         env:

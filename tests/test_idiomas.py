@@ -1,4 +1,4 @@
-"""Pruebas sin red (la red se simula). Las de ffmpeg y rsvg-convert son de verdad si están instalados."""
+"""Pruebas sin red (la red se simula). Las de ffmpeg son de verdad si está instalado."""
 import json
 import os
 import shutil
@@ -13,11 +13,10 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from idiomas import doblar, entregar, fuente, ia, portada, principal, red, traducir, youtube  # noqa: E402
+from idiomas import doblar, entregar, fuente, ia, principal, red, traducir, youtube  # noqa: E402
 
 CONF = principal.cargar_conf()
 HAY_FFMPEG = bool(shutil.which("ffmpeg"))
-HAY_RSVG = bool(shutil.which("rsvg-convert"))
 
 
 def resp(status=200, cuerpo=b"", cabeceras=None):
@@ -162,7 +161,7 @@ class TestGemini(ConRed):
             if len(llamadas) == 1:
                 return gemini({"titulo": "T", "descripcion": "sin enlaces"})
             if idioma == "zh-CN":                               # el enlace con su punto chino pegado vale
-                return gemini({"titulo": "标题", "descripcion": "下载：https://github.com/x/y。\n00:00 简介\n01:30 安装"})
+                return gemini({"titulo": "标题", "descripcion": "下载：https://github.com/x/y。\n00:00 简介\n01:30 安装\n#PS5"})
             if idioma == "hi":                                  # más de 5000 bytes: no vale (cada letra, 3 bytes)
                 return gemini({"titulo": "शीर्षक", "descripcion": "https://github.com/x/y 00:00 01:30 " + "क" * 1700})
             return gemini({"titulo": f"Titre {idioma}", "descripcion": "Download: https://github.com/x/y\n00:00 Intro\n"
@@ -172,6 +171,9 @@ class TestGemini(ConRed):
         self.assertEqual(out["en"]["titulo"], "Titre en")
         self.assertEqual(out["zh-CN"]["titulo"], "标题")
         self.assertNotIn("hi", out)                             # ese idioma se queda fuera; los demás siguen
+        # Los hashtags del canal se quedan como en español: uno traducido no vale
+        self.assertIn("hashtags", traducir.problema("fr", {"titulo": "T", "descripcion": "https://github.com/x/y\n"
+                                                           "00:00 a\n01:30 b\n#PS5Francais"}, "Truco PS5", desc))
         self.assertEqual(traducir._urls("(https://t.me/x) y https://a.b/c."), {"https://t.me/x", "https://a.b/c"})
 
     def test_frases_por_tandas(self):
@@ -328,58 +330,6 @@ class TestDoblaje(unittest.TestCase):
             doblar.sintetizar(["a"] * 10, "x", self.d, registro=lambda *_: None)
 
 
-@unittest.skipUnless(HAY_RSVG and HAY_FFMPEG, "sin rsvg-convert")
-class TestPortadas(unittest.TestCase):
-    def setUp(self):
-        self.d = tempfile.mkdtemp()
-        img = np.zeros((720, 1280, 3), np.uint8)
-        img[:] = (40, 90, 160)
-        import cv2
-        cv2.putText(img, "INSTALA YA", (300, 200), cv2.FONT_HERSHEY_SIMPLEX, 4, (0, 255, 255), 12)
-        self.base = os.path.join(self.d, "base.jpg")
-        cv2.imwrite(self.base, img)
-        self.bloques = [{"caja": (280, 90, 1000, 230), "texto_es": "INSTALA YA", "color": "#FFFF00", "borde": "#000000",
-                         "mayusculas": True, "traducciones": {"fr": "Installe-le", "zh-CN": "立即安装", "ar": "ثبّته الآن",
-                                                             "hi": "अभी इंस्टॉल करें", "en": "Install now",
-                                                             "pt-BR": "Instale já"}}]
-
-    def tearDown(self):
-        shutil.rmtree(self.d, ignore_errors=True)
-
-    def _hay_fuente(self, f):
-        p = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True)
-        return f in p.stdout
-
-    def test_borrar_y_pintar_en_varios_idiomas(self):
-        import cv2
-        limpia = portada.borrar(self.base, self.bloques, os.path.join(self.d, "limpia.jpg"))
-        a = cv2.imread(limpia)
-        self.assertLess(np.abs(a[150, 640].astype(int) - [40, 90, 160]).max(), 60)   # sin las letras amarillas
-        idiomas = ["fr", "en"] + [c for c in ("zh-CN", "ar", "hi") if self._hay_fuente(portada.FUENTES[c])]
-        for c in idiomas:
-            sal = portada.pintar(limpia, self.bloques, c, c == "ar", os.path.join(self.d, f"portada_{c}.jpg"))
-            img = cv2.imread(sal)
-            self.assertEqual(img.shape[:2], (720, 1280))
-            self.assertLess(os.path.getsize(sal), 2_000_000)
-            caja = img[90:230, 280:1000].astype(int)
-            amarillo = ((caja[..., 2] > 180) & (caja[..., 1] > 180) & (caja[..., 0] < 100)).mean()
-            self.assertGreater(amarillo, 0.03, c)               # el texto traducido está en su caja
-            fuera = img[300:700, 0:1280].astype(int)
-            self.assertLess(((fuera[..., 2] > 180) & (fuera[..., 1] > 180) & (fuera[..., 0] < 100)).mean(), 0.001)
-
-    def test_mayusculas_y_dos_lineas(self):
-        lineas, tam, _, ys = portada.colocar("Instale isto agora mesmo", "pt-BR", (100, 100, 400, 400))
-        self.assertEqual(len(lineas), 2)
-        self.assertLess(ys[0], ys[1])
-        uno, tam1, _, _ = portada.colocar("OK", "en", (100, 100, 400, 160))
-        self.assertEqual(uno, ["OK"])
-
-    def test_normalizar_4_3(self):
-        import cv2
-        ruta = os.path.join(self.d, "sd.jpg")
-        cv2.imwrite(ruta, np.full((480, 640, 3), 128, np.uint8))
-        out = cv2.imread(portada.normalizar(ruta, os.path.join(self.d, "n.jpg")))
-        self.assertEqual(out.shape[:2], (720, 1280))
 
 
 class TestMirar(ConRed):
@@ -415,23 +365,15 @@ class TestMirar(ConRed):
 class TestPaqueteEntero(ConRed):
     """Todo el procesado con la red, la voz y yt-dlp simulados."""
 
-    @unittest.skipUnless(HAY_FFMPEG and HAY_RSVG, "sin ffmpeg o rsvg-convert")
-    def test_procesar_deja_el_zip_y_avisa(self):
-        with mock.patch.dict(CONF, {"portadas": True}):        # (con portadas: el paquete entero)
-            self._paquete(True)
+    @unittest.skipUnless(HAY_FFMPEG, "sin ffmpeg")
+    def test_procesar_y_publicar_paquete_entero(self):
+        self._paquete()
 
-    def test_sin_portadas_solo_idiomas_completos_y_audios(self):
-        with mock.patch.dict(CONF, {"portadas": False}):
-            self._paquete(False)
-
-    def _paquete(self, con_portadas):
+    def _paquete(self):
         d = tempfile.mkdtemp()
         ruta = os.path.join(d, "estado.json")
         audio = os.path.join(d, "fuente.wav")
         doblar.escribir_wav(audio, 0.2 * np.sin(np.arange(24000 * 20) * 2 * np.pi * 500 / 24000), 24000)
-        import cv2
-        mini = np.full((720, 1280, 3), 90, np.uint8)
-        ok_, buf = cv2.imencode(".jpg", mini)
         locs = {"en": {"title": "Auto title", "description": "https://x.y/z"}}   # (lo que puso el doblaje de YouTube)
         item = {"id": "abcdefghijk", "snippet": {"title": "Truco PS5", "description": "https://x.y/z", "channelId":
                 CONF["canal_id"], "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z",
@@ -455,7 +397,6 @@ class TestPaqueteEntero(ConRed):
                 return resp(200, {"id": "c"})
             return resp(200, {"items": [{"snippet": {"language": "es", "trackKind": "asr"}}]})
         self.rutas["/captions?"] = captions_
-        self.rutas["i.ytimg.com"] = resp(200, buf.tobytes() + b"0" * 6000)
         enviados = []
         textos_tg = []
 
@@ -469,10 +410,6 @@ class TestPaqueteEntero(ConRed):
         def g(url, cab, datos, metodo):
             m = json.loads(datos)
             texto = m["messages"][1]["content"]
-            if isinstance(texto, list):
-                return gemini({"bloques": [{"caja": [100, 100, 300, 900], "texto_es": "HOLA", "color_texto": "#FFFFFF",
-                                            "color_borde": "#000000", "mayusculas": True,
-                                            "traducciones": {c: "HELLO" for c in CONF["idiomas"]}}]})
             escritura = {"zh-CN": " 中文标题", "hi": " हिंदी शीर्षक", "ar": " عنوان", "ru": " Заголовок"}
             sistema = m["messages"][0]["content"]
             if "<actual_titulo>" in texto:                      # (revisión de lo que puso YouTube: está bien)
@@ -510,16 +447,14 @@ class TestPaqueteEntero(ConRed):
         z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
         nombres = set(z.namelist())
         completos = {"fr", "zh-CN", "hi", "id", "ru"}        # (indonesio y ruso: subtítulos, sin doblaje)
-        self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json"} | ({"prompts_portadas.txt"} if con_portadas
-                                                                                else set()) | {
+        self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json"} | {
                          "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
         self.assertEqual({x for x in nombres if x.endswith(".srt")},
                          {f"subtitulos_{c}.srt" for c in completos} | {"subtitulos_es.srt"})
         self.assertIn("revisada", z.read("subtitulos_es.srt").decode())   # el español, ya revisado
         self.assertNotIn("audio_id.m4a", nombres)
         self.assertNotIn("audio_en.m4a", nombres)               # inglés, portugués y árabe: YouTube ya los dobla
-        self.assertEqual({x for x in nombres if x.startswith("portada_")},
-                         {f"portada_{c}.jpg" for c in CONF["idiomas"]} if con_portadas else set())
+        self.assertFalse([x for x in nombres if x.startswith("portada_") or x.endswith(".jpg")])   # sin miniaturas
         meta = json.loads(z.read("titulos_y_descripciones.json"))
         # Todos menos el inglés, que ya tenía título en YouTube y la revisión dio por bueno
         self.assertEqual(set(meta), set(CONF["idiomas"]) - {"en"})
@@ -536,10 +471,9 @@ class TestPaqueteEntero(ConRed):
         self.assertEqual(subidas[0], "es-ES")                   # 1.º el español revisado
         self.assertEqual(sorted(subidas[1:]), ["fr", "hi", "id", "ru", "zh-Hans"])
         self.assertEqual(enviados[0], "sendMessage")
-        self.assertEqual(enviados.count("sendDocument"), 4 if con_portadas else 3)   # (ZIP de miniaturas +) 3 audios
-        if not con_portadas:
-            self.assertNotIn("Miniatura", textos_tg[0])
-            self.assertNotIn("Inglés (EE. UU.): ábrelo", textos_tg[0])   # (nada a mano en inglés)
+        self.assertEqual(enviados.count("sendDocument"), 3)    # solo los 3 audios
+        self.assertNotIn("Miniatura", textos_tg[0])
+        self.assertNotIn("Inglés (EE. UU.): ábrelo", textos_tg[0])   # (nada a mano en inglés)
         self.assertIn("Ya en YouTube, solo", textos_tg[0])
         self.assertIn("Subtítulos en español revisados", textos_tg[0])
         self.assertIn("Te toca en Studio", textos_tg[0])
@@ -615,26 +549,7 @@ class TestRevision(ConRed):
         self.assertIn("no es público", mensajes[0])
         shutil.rmtree(d, ignore_errors=True)
 
-    @unittest.skipUnless(HAY_RSVG, "sin rsvg-convert")
-    def test_dos_lineas_caben_en_su_caja(self):
-        import cv2
-        caja = (100, 100, 700, 260)
-        lineas, tam, x, ys = portada.colocar("Instale agora mesmo no seu console", "pt-BR", caja)
-        d = tempfile.mkdtemp()
-        base = os.path.join(d, "b.jpg")
-        cv2.imwrite(base, np.zeros((720, 1280, 3), np.uint8))
-        b = [{"caja": caja, "texto_es": "x", "color": "#FFFFFF", "borde": "#000000", "mayusculas": False,
-              "traducciones": {"pt-BR": "Instale agora mesmo no seu console"}}]
-        img = cv2.imread(portada.pintar(base, b, "pt-BR", False, os.path.join(d, "p.jpg")))
-        filas = np.nonzero((img.max(axis=2) > 120).any(axis=1))[0]
-        self.assertGreaterEqual(filas.min(), caja[1] - 8)
-        self.assertLessEqual(filas.max(), caja[3] + 8)
-        shutil.rmtree(d, ignore_errors=True)
 
-    def test_chino_se_parte_por_caracteres(self):
-        ops = list(portada._opciones("PS5 越狱教程完整版本", "zh-CN"))
-        self.assertEqual(len(ops), 2)
-        self.assertGreater(min(len(x) for x in ops[1]), 3)       # no «PS5» / todo lo demás
 
 
 if __name__ == "__main__":
@@ -657,22 +572,7 @@ class TestCorrecciones(unittest.TestCase):
             self.assertNotIn("error", out)
             self.assertNotIn("reintentar_en", out)
 
-    def test_portada_limpia_solo_de_internet(self):
-        for url in ("http://example.com/a.jpg", "https://localhost/a.jpg", "https://127.0.0.1/a.jpg",
-                    "https://100.101.102.103/a.jpg", "https://192.168.1.10/a.jpg", "https://10.0.0.5/x.png",
-                    "https://[::1]/a.png", "file:///etc/passwd", ""):
-            self.assertFalse(principal.url_segura(url), url)
-        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("100.64.0.9", 443))]):
-            self.assertFalse(principal.url_segura("https://casa.ejemplo.com/a.jpg"))   # DNS que apunta a la tailnet
-        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("142.250.184.14", 443))]):
-            self.assertTrue(principal.url_segura("https://i.ytimg.com/vi/x/maxresdefault.jpg"))
 
-    def test_chino_no_parte_palabras_latinas(self):
-        texto = "破解PS5越狱GoldHEN教程"
-        for lineas in portada._opciones(texto, "zh-CN"):
-            if len(lineas) == 2:
-                for pal in ("PS5", "GoldHEN"):
-                    self.assertTrue(pal in lineas[0] or pal in lineas[1], lineas)
 
     def test_idioma_desconocido_avisa(self):
         avisos = []
@@ -760,28 +660,7 @@ class TestAuditoria2(ConRed):
             ia.pedir(conf, "s", "c")
         self.assertTrue(any(12.5 < x <= 13 for x in esperas))
 
-    def test_bloque_raro_de_vision_prueba_el_siguiente_modelo(self):
-        llamadas = []
 
-        def g(url, cab, datos, metodo):
-            m = json.loads(datos)["model"]
-            llamadas.append(m)
-            if len(llamadas) == 1:
-                return gemini({"bloques": ["texto suelto"]})
-            return gemini({"bloques": []})
-        self.rutas["generativelanguage"] = g
-        import cv2
-        ruta = os.path.join(tempfile.mkdtemp(), "m.jpg")
-        cv2.imwrite(ruta, np.full((72, 128, 3), 90, np.uint8))
-        self.assertEqual(portada.detectar(CONF, ruta, ["fr"], lambda *_: None), [])
-        self.assertEqual(len(set(llamadas)), 2)
-
-    def test_url_segura_solo_puerto_443(self):
-        with mock.patch("socket.getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("142.250.184.14", 443))]):
-            self.assertTrue(principal.url_segura("https://example.com/a.jpg"))
-            self.assertTrue(principal.url_segura("https://example.com:443/a.jpg"))
-            self.assertFalse(principal.url_segura("https://example.com:8443/a.jpg"))
-            self.assertFalse(principal.url_segura("https://example.com:99999/a.jpg"))
 
     def test_sin_proxy_la_ronda_sale_en_verde_y_a_mano_en_rojo(self):
         from idiomas import __main__ as cli
@@ -844,7 +723,7 @@ class TestEdicionYouTube(ConRed):
                                                                       "defaultLanguage": default},
                                      "status": {"privacyStatus": priv}, "localizations": locs}]})
 
-    def test_no_toca_lo_que_ya_hay_ni_idiomas_solo_portada(self):
+    def test_no_toca_lo_que_ya_hay_sin_revision(self):
         locs = {"en-US": {"title": "A", "description": "B"}, "zh-CN": {"title": "已有的标题", "description": "x"}}
         puts = []
 
@@ -990,14 +869,12 @@ class TestSegundaPasada(unittest.TestCase):
 class TestMensajeTelegram(unittest.TestCase):
     def test_titulos_que_ya_estaban_cuentan_y_se_abre_el_idioma(self):
         d = tempfile.mkdtemp()
-        for c in ("fr", "en"):
-            open(os.path.join(d, f"portada_{c}.jpg"), "wb").write(b"x")
         open(os.path.join(d, "audio_fr.m4a"), "wb").write(b"x")
         textos = []
         with mock.patch.object(entregar, "mandar", lambda t: textos.append(t) or True), \
                 mock.patch.object(entregar, "mandar_archivo", lambda *a: True):
             entregar.enviar({"id": "abcdefghijk", "titulo": "T", "idiomas": ["fr", "en"], "completos": ["fr"],
-                             "doblados": ["fr"], "portadas": ["fr", "en"]}, CONF, d,
+                             "doblados": ["fr"]}, CONF, d,
                             {"titulos": ["fr"], "subtitulos": ["fr"]})
         self.assertIn("Títulos y descripciones: Francés", textos[0])
         self.assertIn("Francés: ábrelo (ya está en la lista)", textos[0])

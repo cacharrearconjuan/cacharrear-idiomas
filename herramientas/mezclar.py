@@ -6,7 +6,7 @@ pedido a mano, por ejemplo).
 
 base = lo que había al empezar; mio = lo que deja este trabajo; suyo = lo que hay ahora en la rama.
 Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave, «vistos» se
-junta (sin orden), igual que «idiomas», «doblados», «portadas», «titulos» y «subtitulos», «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
+junta (sin orden), igual que «idiomas», «doblados», «titulos» y «subtitulos», «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
 un vídeo que uno de los dos dejó «hecho» sigue hecho (sin error ni reintento pendiente). En lo demás gana «mio».
 Si «mio» o «suyo» no se pueden leer, falla: un «{}» haría creer que el otro lo borró todo.
 """
@@ -18,7 +18,7 @@ FALTA = object()
 
 MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
 FECHAS_MAX = {"actualizado", "desde"}   # fechas ISO que solo avanzan
-LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "portadas", "titulos", "subtitulos", "espanol", "corregidos"}   # sin orden: se suman
+LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "titulos", "subtitulos", "espanol", "corregidos"}   # sin orden: se suman
 
 
 def mezclar(base, mio, suyo, clave=None):

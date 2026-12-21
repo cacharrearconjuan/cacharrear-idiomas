@@ -6,7 +6,6 @@
   "max_segundos_a_mano": 5400,
   "max_intentos": 4,
   "publicar_en_youtube": true,
-  "portadas": false,
   "espanol": {"corregir": true, "subir_subtitulos": true, "yt": "es-ES"},
   "glosario_no_traducir": [
     "Cacharrear con Juan", "PS5", "PS4", "FPKG", "PKG", "Jailbreak", "Exploit", "Payload", "DNS", "Fire TV",
@@ -26,7 +25,6 @@
   "ia": {
     "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "modelos_texto": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-helium"],
-    "modelos_vision": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
     "separacion_s": 5,
     "separacion_flash_s": 13,
     "frases_por_tanda": 65
@@ -40,11 +38,6 @@
     "rampa_ms": 80,
     "bitrate": "96k",
     "simultaneas_tts": 4
-  },
-  "portada": {
-    "ancho": 1280,
-    "alto": 720,
-    "max_bytes": 2000000
   },
   "telegram_max_mb": 48
 }

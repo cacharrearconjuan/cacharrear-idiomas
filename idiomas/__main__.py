@@ -1,6 +1,6 @@
 """python -m idiomas toca | mirar | procesar | publicar | diagnostico
 
-Lo que se escribe a mano al lanzar el workflow (el vídeo, la portada limpia) se lee del evento de GitHub
+Lo que se escribe a mano al lanzar el workflow (el vídeo y los idiomas) se lee del evento de GitHub
 (GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público,
 y un vídeo oculto pedido por error no debe salir ahí."""
 import argparse
@@ -24,7 +24,6 @@ def main():
     a.add_argument("modo", choices=["toca", "mirar", "procesar", "publicar", "diagnostico"])
     a.add_argument("--video", default="")
     a.add_argument("--idiomas", default="")
-    a.add_argument("--portada-limpia", default="")
     a.add_argument("--estado", default="_estado/estado.json")
     a.add_argument("--trabajo", default="trabajo")
     a.add_argument("--a-mano", action="store_true", help="pedido a mano: avisa si no vale y admite vídeos largos")
@@ -64,9 +63,8 @@ def main():
         ok = principal.publicar(conf, x.estado, vid, x.trabajo)
         sys.exit(0 if ok or ok is None else 1)
     idiomas = x.idiomas or (ent.get("idiomas") if x.a_mano else "") or ""
-    limpia = x.portada_limpia or (ent.get("portada_limpia") if x.a_mano else "") or ""
     ok = principal.procesar(conf, x.estado, vid, x.trabajo,
-                            [i.strip() for i in idiomas.split(",") if i.strip()] or None, limpia, a_mano=x.a_mano)
+                            [i.strip() for i in idiomas.split(",") if i.strip()] or None, a_mano=x.a_mano)
     # En rojo en Actions si no llegó el paquete; None = nada que hacer (sin proxy en una ronda automática, o ya en
     # marcha en otro trabajo): en verde, para no mandar correos de fallo cada 3 h con el OMV apagado
     sys.exit(0 if ok or ok is None else 1)

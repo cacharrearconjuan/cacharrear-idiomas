@@ -131,6 +131,8 @@ def _valida(c, x, titulo, descripcion):
         raise ia.FalloIA(f"enlaces distintos ({len(urls - d_urls)} faltan, {len(d_urls - urls)} sobran)")
     if _capitulos(desc) != _capitulos(descripcion):   # los mismos capítulos, en el mismo orden
         raise ia.FalloIA("los capítulos no coinciden")
+    if _hashtags(desc) != _hashtags(descripcion):   # los hashtags del canal, siempre como en español
+        raise ia.FalloIA("hashtags distintos del original")
     mala = motivo_mala(c, t, desc, titulo, descripcion)   # (p. ej., el título en chino… en español)
     if mala:
         raise ia.FalloIA(mala)
@@ -143,13 +145,13 @@ def revisar(conf, idioma, titulo, descripcion, actual, registro=print):
                    descripcion)
     if mal:                                     # (otro idioma, enlaces o capítulos rotos…): traducción nueva
         registro(f"[traducir] {idioma}: la de YouTube no vale ({mal}): la rehago")
-        return _metadatos_uno(conf, titulo, descripcion, idioma, registro)
+        return dict(_metadatos_uno(conf, titulo, descripcion, idioma, registro), errores=[f"rehecha: {mal}"])
     sistema = ("You are a strict reviewer of YouTube title and description translations for a Spanish tech channel "
                "(PS5 scene, Windows, Fire TV, home servers). Compare the Spanish original with the current " +
                NOMBRES.get(idioma, idioma) + " translation. Report ONLY real errors: wrong meaning, missing or added "
                "content, untranslated Spanish text, technical names that were translated or misspelled (keep: " +
                _glosario(conf) + "), unnatural or machine-sounding phrasing that a native viewer would notice, or a "
-               "title that is not catchy at all. Style preferences are NOT errors. If there are no real errors, "
+               "title that is not catchy at all. Hashtags must stay EXACTLY as in the Spanish original (never translate them, a Spanish hashtag is NOT an error). Style preferences are NOT errors. If there are no real errors, "
                "reply {\"errores\": []}. Otherwise reply with the corrected full translation, keeping every URL, "
                "chapter timestamp and hashtag exactly as in the original, title max 100 characters: "
                "{\"errores\": [\"...\"], \"titulo\": \"...\", \"descripcion\": \"...\"}. Reply only with JSON.")
@@ -210,6 +212,10 @@ def corregir_espanol(conf, lista, registro=print):
     cambiadas = sum(1 for f in lista if nuevo.get(f["id"], f["texto"]) != f["texto"])
     registro(f"[español] transcripción revisada: {cambiadas} de {len(lista)} frases corregidas")
     return [dict(f, texto=nuevo.get(f["id"], f["texto"])) for f in lista]
+
+
+def _hashtags(texto):
+    return sorted(set(re.findall(r"#\w+", URL.sub(" ", texto or ""))))
 
 
 def _capitulos(texto):

@@ -1,19 +1,14 @@
 """Orquestación: mirar si hay vídeos nuevos, procesar uno (audio → Whisper → traducciones → doblajes →
-portadas → paquete → Telegram) y el diagnóstico. El estado (rama «estado», pública) solo guarda ids, títulos
+paquete → YouTube y Telegram) y el diagnóstico. El estado (rama «estado», pública) solo guarda ids, títulos
 de vídeos públicos y en qué punto va cada uno."""
-import ipaddress
 import json
 import os
 import shutil
-import socket
 import subprocess
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import youtube_edicion, doblar, entregar, fuente, ia, portada, red, traducir, youtube
+from . import youtube_edicion, doblar, entregar, fuente, ia, red, traducir, youtube
 
 
 def cargar_conf(ruta=None):
@@ -118,82 +113,6 @@ def _enlace_artefacto():
     return f"{s}/{r}/actions/runs/{i}" if s and r and i else ""
 
 
-def url_segura(url):
-    """¿Se puede bajar algo de aquí? Solo https y a un servidor de internet: nunca de la red de casa, de la tailnet
-    (100.64.0.0/10), de la propia máquina ni de direcciones privadas o reservadas (la portada limpia la escribe una
-    persona a mano: que un enlace raro no sirva para mirar dentro de la red)."""
-    u = urllib.parse.urlsplit(str(url or ""))
-    try:
-        puerto = u.port
-    except ValueError:
-        return False
-    if u.scheme != "https" or not u.hostname or puerto not in (None, 443):
-        return False
-    try:
-        ips = {x[4][0] for x in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)}
-    except (socket.gaierror, UnicodeError, OSError):
-        return False
-    return bool(ips) and all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips)
-
-
-class _SinSaltosRaros(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not url_segura(newurl):
-            raise urllib.error.HTTPError(newurl, code, "redirección a un sitio no permitido", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _portada_limpia(url, carpeta, tope=15 * 1024 * 1024):
-    """La miniatura sin texto que pasa Juan a mano → ruta, o "" si no vale (solo imágenes, 15 MB como mucho)."""
-    if not url_segura(url):
-        return ""
-    try:
-        abrir = urllib.request.build_opener(_SinSaltosRaros)
-        with abrir.open(urllib.request.Request(url, headers={"User-Agent": red.UA}), timeout=60) as r:
-            if not str(r.headers.get("Content-Type") or "").startswith("image/"):
-                return ""
-            datos = r.read(tope + 1)
-    except (urllib.error.URLError, OSError, ValueError):
-        return ""
-    if len(datos) < 5000 or len(datos) > tope:
-        return ""
-    ruta = os.path.join(carpeta, "limpia_original.img")
-    with open(ruta, "wb") as f:
-        f.write(datos)
-    return ruta
-
-
-def portadas(conf, yt_id, idiomas, carpeta, salida, limpia_url="", registro=print, avisos=None):
-    """{idioma: ruta} de las portadas y el texto de prompts_portadas.txt. Sin texto que traducir, ninguna."""
-    original = fuente.miniatura(yt_id, carpeta)
-    if not original:
-        raise portada.FalloPortada("el vídeo no tiene miniatura")
-    W, H = conf["portada"]["ancho"], conf["portada"]["alto"]
-    base = portada.normalizar(original, os.path.join(carpeta, "miniatura_1280.jpg"), W, H)
-    bloques = portada.detectar(conf, base, idiomas, registro)
-    if not bloques:
-        return {}, ""
-    limpia = _portada_limpia(limpia_url, carpeta)
-    if limpia_url and not limpia:
-        registro("[portada] la portada limpia pedida no vale (no es https, no es una imagen, pesa más de 15 MB o "
-                 "no se pudo bajar): borro el texto de la miniatura")
-        if avisos is not None:
-            avisos.append("La portada limpia que pasaste no se pudo usar: las portadas salen de borrar el texto.")
-    if limpia:
-        fondo = portada.normalizar(limpia, os.path.join(carpeta, "limpia_1280.png"), W, H)
-    else:
-        fondo = portada.borrar(base, bloques, os.path.join(carpeta, "sin_texto.png"))
-    out = {}
-    for c in idiomas:
-        try:
-            out[c] = portada.pintar(fondo, bloques, c, conf["idiomas"][c].get("rtl", False),
-                                    os.path.join(salida, f"portada_{c}.jpg"), W, H, conf["portada"]["max_bytes"])
-        except portada.FalloPortada as ex:
-            registro(f"[portada] {c}: {ex}")
-    nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
-    return out, portada.prompts(bloques, idiomas, nombres)
-
-
 def _cambiar(ruta_estado, yt_id, cambio):
     """Vuelve a leer el estado del disco (puede traer lo que guardó otro trabajo al mezclar en la rama), aplica
     `cambio(x)` solo a este vídeo y guarda. `cambio` devuelve False para quitar el vídeo del estado."""
@@ -237,7 +156,7 @@ def _guardar_ya(e, ruta_estado):
             print(f"[estado] no se pudo subir ya el estado: {type(ex).__name__}")
 
 
-def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_mano=False, registro=print):
+def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print):
     """Todo el paquete de un vídeo. True si llegó a Telegram."""
     todos = list(conf["idiomas"])
     raros = [c for c in (idiomas or []) if c not in conf["idiomas"]]
@@ -362,16 +281,6 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
             avisos += [f"{conf['idiomas'][c]['nombre']}: {a}" for a in av]
         except Exception as ex:  # noqa: BLE001 (un idioma sin voz no tumba los demás)
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin doblaje ({type(ex).__name__}: {red.sin_urls(ex)[:80]})")
-    if not conf.get("portadas", True):              # (las miniaturas por idioma las hace Juan por su cuenta)
-        hechas, prompts_txt = {}, ""
-    else:
-        try:
-            hechas, prompts_txt = portadas(conf, yt_id, idiomas, carpeta, salida, limpia_url, registro, avisos)
-            if not hechas:
-                avisos.append("La miniatura no tiene texto que traducir: no hacen falta portadas por idioma.")
-        except Exception as ex:  # noqa: BLE001 (sin portadas, el resto del paquete vale igual)
-            hechas, prompts_txt = {}, ""
-            avisos.append(f"Sin portadas ({type(ex).__name__}: {red.sin_urls(ex)[:100]})")
     if con_texto and not textos:
         _fallo(yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
         return False
@@ -383,11 +292,11 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         _cambiar(ruta_estado, yt_id, lambda x: False)
         registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no entrego nada")
         return False
-    entregar.empaquetar(salida, v, meta, conf, doblados, list(hechas), prompts_txt, avisos)
+    entregar.empaquetar(salida, v, meta, conf, doblados, avisos)
     # Lo que necesita el paso siguiente («publicar»: sube a YouTube lo que tiene API y manda a Telegram el resto)
     with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
         json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": idiomas, "completos": sorted(textos),
-                   "doblados": sorted(doblados), "portadas": sorted(hechas), "corregir": corregir,
+                   "doblados": sorted(doblados), "corregir": corregir,
                    "espanol": os.path.exists(os.path.join(salida, "subtitulos_es.srt")), "avisos": avisos},
                   f, ensure_ascii=False)
 
@@ -395,12 +304,11 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
         x.update(estado="preparado", actualizado=iso(ahora()),
                  idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
-                 doblados=sorted(set(x.get("doblados") or []) | set(doblados)),
-                 portadas=sorted(set(x.get("portadas") or []) | set(hechas)))
+                 doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
     _cambiar(ruta_estado, yt_id, final)
     shutil.rmtree(carpeta, ignore_errors=True)
     registro(f"[procesar] {yt_id}: preparado en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos))}; "
-             f"doblados: {', '.join(doblados) or 'ninguno'}; portadas: {len(hechas)})")
+             f"doblados: {', '.join(doblados) or 'ninguno'})")
     return True
 
 
@@ -500,14 +408,6 @@ def diagnostico(conf, video_id=""):
                 + (f" (sustituidas: {'; '.join(cambiadas)})" if cambiadas else ""))
     ok &= _probar("Voces (edge-tts)", voces)
 
-    def fuentes():
-        import subprocess
-        p = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=30)
-        faltan = [f for f in set(portada.FUENTES.values()) if f not in p.stdout]
-        if faltan:
-            raise RuntimeError("faltan fuentes: " + ", ".join(faltan))
-        return "Noto para árabe, chino e hindi"
-    ok &= _probar("Fuentes", fuentes)
     def localizaciones():
         acceso = youtube.token_acceso()
         vid = video_id
