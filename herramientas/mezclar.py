@@ -18,7 +18,7 @@ FALTA = object()
 
 MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
 FECHAS_MAX = {"actualizado", "desde"}   # fechas ISO que solo avanzan
-LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "portadas", "titulos", "subtitulos"}   # sin orden: se suman
+LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "portadas", "titulos", "subtitulos", "espanol", "corregidos"}   # sin orden: se suman
 
 
 def mezclar(base, mio, suyo, clave=None):

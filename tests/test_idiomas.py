@@ -432,7 +432,7 @@ class TestPaqueteEntero(ConRed):
         import cv2
         mini = np.full((720, 1280, 3), 90, np.uint8)
         ok_, buf = cv2.imencode(".jpg", mini)
-        locs = {"en": {"title": "Auto title", "description": "auto"}}   # (lo que puso el doblaje de YouTube)
+        locs = {"en": {"title": "Auto title", "description": "https://x.y/z"}}   # (lo que puso el doblaje de YouTube)
         item = {"id": "abcdefghijk", "snippet": {"title": "Truco PS5", "description": "https://x.y/z", "channelId":
                 CONF["canal_id"], "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z",
                 "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "public"},
@@ -473,13 +473,21 @@ class TestPaqueteEntero(ConRed):
                 return gemini({"bloques": [{"caja": [100, 100, 300, 900], "texto_es": "HOLA", "color_texto": "#FFFFFF",
                                             "color_borde": "#000000", "mayusculas": True,
                                             "traducciones": {c: "HELLO" for c in CONF["idiomas"]}}]})
-            escritura = {"zh-CN": " 中文标题", "hi": " हिंदी शीर्षक", "ar": " عنوان"}
+            escritura = {"zh-CN": " 中文标题", "hi": " हिंदी शीर्षक", "ar": " عنوان", "ru": " Заголовок"}
+            sistema = m["messages"][0]["content"]
+            if "<actual_titulo>" in texto:                      # (revisión de lo que puso YouTube: está bien)
+                return gemini({"errores": []})
+            if "proofread" in sistema:                          # (revisión del español: «corrige» una palabra)
+                ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+                return gemini({"frases": [{"id": i, "texto": f"Frase número {i - 1} del vídeo con bastantes "
+                                                               "palabras, revisada."} for i in ids]})
             if "<titulo>" in texto:                             # (un idioma por petición)
                 c = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
                 return gemini({"titulo": "Title " + c + escritura.get(c, ""), "descripcion": "https://x.y/z"})
             ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
-            sistema = m["messages"][0]["content"]
-            t = "一二三四五" if "Chinese" in sistema else "एक दो तीन चार" if "Hindi" in sistema else "un deux trois"
+            destino = sistema.split(" into ", 1)[1].split(" for dubbing")[0]   # (el sistema cita «French and Hindi»)
+            t = ("一二三四五" if "Chinese" in destino else "एक दो तीन चार" if "Hindi" in destino else "раз два три"
+                 if "Russian" in destino else "un deux trois")
             return gemini({"frases": [{"id": i, "texto": t} for i in ids]})
         self.rutas["generativelanguage"] = g
 
@@ -501,16 +509,20 @@ class TestPaqueteEntero(ConRed):
         self.assertEqual(enviados, [])                         # procesar ya no manda nada: lo hace publicar
         z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
         nombres = set(z.namelist())
-        completos = {"fr", "zh-CN", "hi"}
+        completos = {"fr", "zh-CN", "hi", "id", "ru"}        # (indonesio y ruso: subtítulos, sin doblaje)
         self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json"} | ({"prompts_portadas.txt"} if con_portadas
                                                                                 else set()) | {
                          "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
-        self.assertEqual({x for x in nombres if x.endswith(".srt")}, {f"subtitulos_{c}.srt" for c in completos})
+        self.assertEqual({x for x in nombres if x.endswith(".srt")},
+                         {f"subtitulos_{c}.srt" for c in completos} | {"subtitulos_es.srt"})
+        self.assertIn("revisada", z.read("subtitulos_es.srt").decode())   # el español, ya revisado
+        self.assertNotIn("audio_id.m4a", nombres)
         self.assertNotIn("audio_en.m4a", nombres)               # inglés, portugués y árabe: YouTube ya los dobla
         self.assertEqual({x for x in nombres if x.startswith("portada_")},
                          {f"portada_{c}.jpg" for c in CONF["idiomas"]} if con_portadas else set())
         meta = json.loads(z.read("titulos_y_descripciones.json"))
-        self.assertEqual(set(meta), completos)                  # (en ya tenía título en YouTube)
+        # Todos menos el inglés, que ya tenía título en YouTube y la revisión dio por bueno
+        self.assertEqual(set(meta), set(CONF["idiomas"]) - {"en"})
         # Publicar: con la clave de edición
         env2 = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_IDIOMAS": "e",
                 "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1"}
@@ -519,20 +531,23 @@ class TestPaqueteEntero(ConRed):
                                                registro=lambda *_: None))
         self.assertEqual(len(puts), 1)
         self.assertEqual(set(puts[0]), {"id", "localizations"})
-        self.assertEqual(puts[0]["localizations"]["en"], {"title": "Auto title", "description": "auto"})   # intacto
-        self.assertEqual(set(puts[0]["localizations"]), {"en", "fr", "zh-Hans", "hi"})
-        self.assertEqual(sorted(subidas), ["fr", "hi", "zh-Hans"])
+        self.assertEqual(puts[0]["localizations"]["en"], {"title": "Auto title", "description": "https://x.y/z"})   # intacto
+        self.assertEqual(set(puts[0]["localizations"]), {"en", "fr", "zh-Hans", "hi", "pt-BR", "ar", "id", "ru"})
+        self.assertEqual(subidas[0], "es-ES")                   # 1.º el español revisado
+        self.assertEqual(sorted(subidas[1:]), ["fr", "hi", "id", "ru", "zh-Hans"])
         self.assertEqual(enviados[0], "sendMessage")
         self.assertEqual(enviados.count("sendDocument"), 4 if con_portadas else 3)   # (ZIP de miniaturas +) 3 audios
         if not con_portadas:
             self.assertNotIn("Miniatura", textos_tg[0])
-            self.assertNotIn("Inglés", textos_tg[0])
-        self.assertIn("Ya subido solo a YouTube", textos_tg[0])
+            self.assertNotIn("Inglés (EE. UU.): ábrelo", textos_tg[0])   # (nada a mano en inglés)
+        self.assertIn("Ya en YouTube, solo", textos_tg[0])
+        self.assertIn("Subtítulos en español revisados", textos_tg[0])
         self.assertIn("Te toca en Studio", textos_tg[0])
         self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
         x = principal.cargar(ruta)["videos"]["abcdefghijk"]
         self.assertEqual(x["estado"], "hecho")
-        self.assertEqual(x["en_youtube"], {"titulos": ["fr", "hi", "zh-CN"], "subtitulos": ["fr", "hi", "zh-CN"]})
+        self.assertEqual(x["en_youtube"], {"espanol": ["es"], "titulos": sorted(set(CONF["idiomas"])),
+                                           "corregidos": [], "subtitulos": ["fr", "hi", "id", "ru", "zh-CN"]})
         shutil.rmtree(d, ignore_errors=True)
 
     def test_sin_proxy_no_gasta_intento(self):
@@ -841,8 +856,10 @@ class TestEdicionYouTube(ConRed):
         self.rutas["/videos?"] = v
         meta = {c: {"titulo": t, "descripcion": "D"} for c, t in (("fr", "T fr"), ("zh-CN", "新标题"), ("en", "T en"),
                                                                 ("hi", "नया शीर्षक"))}
-        puestos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
-        self.assertEqual(set(puts[0]["localizations"]), {"en-US", "zh-CN", "fr", "hi"})   # ni en (solo portada) ni zh
+        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
+        self.assertEqual(set(puts[0]["localizations"]), {"en-US", "zh-CN", "fr", "hi"})   # en y zh ya estaban
+        self.assertEqual(puts[0]["localizations"]["en-US"], {"title": "A", "description": "B"})
+        self.assertEqual(corr, [])
         self.assertEqual(puts[0]["localizations"]["zh-CN"], {"title": "已有的标题", "description": "x"})
 
     def test_rehace_solo_la_traduccion_mala_de_un_idioma_completo(self):
@@ -859,11 +876,31 @@ class TestEdicionYouTube(ConRed):
                 "channelId": CONF["canal_id"], "defaultLanguage": "es-ES", "title": "Cómo INSTALAR AtlasOS",
                 "description": ""}, "status": {"privacyStatus": "public"}, "localizations": locs}]})
         self.rutas["/videos?"] = v
-        puestos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, {"zh-CN": {"titulo": "如何安装 AtlasOS",
-                                                                                   "descripcion": ""}}, lambda *_: None)
+        nuevo = {"zh-CN": {"titulo": "如何安装 AtlasOS", "descripcion": ""}}
+        # Sin la huella de la revisión, no se toca
+        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None)
+        self.assertEqual((puts, corr), ([], []))
+        # Con una huella de otra versión (alguien la cambió en Studio), tampoco
+        puestos, corr, av = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
+                                                     {"zh-CN": "0000000000000000"})
+        self.assertEqual((puts, corr), ([], []))
+        self.assertIn("cambió", av[0])
+        # Con la huella de lo que se revisó: se corrige, y el inglés sigue intacto
+        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
+                                                    {"zh-CN": self.ye.huella(locs["zh-Hans"])})
         self.assertEqual(puts[0]["localizations"]["zh-Hans"]["title"], "如何安装 AtlasOS")
         self.assertEqual(puts[0]["localizations"]["en-US"], {"title": "Auto", "description": "auto"})
-        self.assertEqual(puestos, ["zh-CN"])
+        self.assertEqual(corr, ["zh-CN"])
+
+    def test_nunca_toca_el_espanol(self):
+        locs = {"es-ES": {"title": "Original", "description": "x"}}
+        puts = []
+        self.rutas["/videos?"] = lambda u, c, d, m: (puts.append(1) or resp(200, {})) if m == "PUT" else self._video(locs)
+        conf = json.loads(json.dumps(CONF))
+        conf["idiomas"]["es"] = {"nombre": "Español", "modo": "titulos", "yt": "es-ES"}
+        _, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", conf, {"es": {"titulo": "Otro", "descripcion": ""}},
+                                              lambda *_: None, {"es": self.ye.huella(locs["es-ES"])})
+        self.assertEqual((puts, corr), ([], []))
 
     def test_deteccion_de_idioma(self):
         es = "¿Quieres exprimir al máximo tu PC con un Windows 11 mucho más rápido, limpio y ligero? 🚀"
@@ -878,8 +915,8 @@ class TestEdicionYouTube(ConRed):
 
     def test_sin_idioma_por_defecto_no_escribe(self):
         self.rutas["/videos?"] = self._video({}, default="")
-        puestos, avisos = self.ye.publicar_titulos("t", "abcdefghijk", CONF, {"fr": {"titulo": "T", "descripcion": ""}},
-                                                   lambda *_: None)
+        puestos, _, avisos = self.ye.publicar_titulos("t", "abcdefghijk", CONF,
+                                                      {"fr": {"titulo": "T", "descripcion": ""}}, lambda *_: None)
         self.assertEqual(puestos, [])
         self.assertIn("idioma del título", avisos[0])
         self.assertFalse([p for p in self.pedidos if p[1]])     # ningún PUT
@@ -965,3 +1002,42 @@ class TestMensajeTelegram(unittest.TestCase):
         self.assertIn("Títulos y descripciones: Francés", textos[0])
         self.assertIn("Francés: ábrelo (ya está en la lista)", textos[0])
         self.assertNotIn("Añadir idioma", textos[0])
+
+
+class TestRevisarTraducciones(ConRed):
+    def test_revision_bien_mal_y_rota(self):
+        llamadas = []
+
+        def g(url, cab, datos, metodo):
+            texto = json.loads(datos)["messages"][1]["content"]
+            llamadas.append(texto)
+            if "<actual_titulo>\nBuen" in texto:
+                return gemini({"errores": []})
+            if "<actual_titulo>" in texto:
+                return gemini({"errores": ["«Atlas Manager» traducido"], "titulo": "Install AtlasOS with Atlas Manager",
+                               "descripcion": "Guide https://x.y/z"})
+            return gemini({"titulo": "Fresh title", "descripcion": "New https://x.y/z"})
+        self.rutas["generativelanguage"] = g
+        es_t, es_d = "Instalar AtlasOS con Atlas Manager", "Guía https://x.y/z"
+        self.assertIsNone(traducir.revisar(CONF, "en", es_t, es_d, {"title": "Buen título",
+                                                                     "description": "Guide https://x.y/z"}))
+        r = traducir.revisar(CONF, "en", es_t, es_d, {"title": "Install AtlasOS with Atlas Director",
+                                                       "description": "Guide https://x.y/z"})
+        self.assertEqual(r["titulo"], "Install AtlasOS with Atlas Manager")
+        # Rota de verdad (sin el enlace): ni se revisa, se traduce de nuevo
+        r = traducir.revisar(CONF, "en", es_t, es_d, {"title": "Install AtlasOS", "description": "Guide"})
+        self.assertEqual(r["titulo"], "Fresh title")
+        self.assertNotIn("<actual_titulo>", llamadas[-1])
+
+    def test_espanol_revisado_sin_cambiar_de_frase(self):
+        def g(url, cab, datos, metodo):
+            ids = [int(x.split("]")[0]) for x in json.loads(datos)["messages"][1]["content"].split("[")[1:]]
+            return gemini({"frases": [{"id": i, "texto": "Instala Atlas Manager en el PC." if i == 1 else
+                                       "Esto es otra cosa completamente distinta y mucho mucho más larga que antes."}
+                                      for i in ids]})
+        self.rutas["generativelanguage"] = g
+        fs = [{"id": 1, "ini": 0, "fin": 2, "texto": "instala atlas manayer en el pc"},
+              {"id": 2, "ini": 2, "fin": 4, "texto": "vale"}]
+        out = traducir.corregir_espanol(CONF, fs, lambda *_: None)
+        self.assertEqual(out[0]["texto"], "Instala Atlas Manager en el PC.")
+        self.assertEqual(out[1]["texto"], "vale")                 # (una «corrección» que es otra frase: fuera)

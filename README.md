@@ -3,22 +3,24 @@
 Pone en varios idiomas cada vídeo largo nuevo de **Cacharrear con Juan**, lo más automático que deja YouTube.
 Coste: 0 €.
 
-YouTube ya dobla solo el canal al inglés, al portugués (Brasil) y al árabe (audio, subtítulos, título y
-descripción). Indonesio y ruso también los intenta: se le dejan a él. Por eso:
+Orden de cada vídeo:
 
-| Idioma | Título y descripción | Subtítulos | Audio doblado | Miniatura traducida |
+1. **Español primero.** La transcripción (Whisper) la revisa Gemini (ortografía, tildes, nombres técnicos) y se
+   sube como subtítulos en español si el vídeo no tiene ya unos manuales. Es la base de todo lo demás, también del
+   doblaje y la traducción automáticos de YouTube.
+2. **Títulos y descripciones en todos los idiomas.** Los que no hay se traducen; los que ya hay (los del doblaje
+   automático de YouTube o de antes) se revisan y **solo se corrigen si tienen errores de verdad** (otro idioma,
+   sentido cambiado, nombres técnicos traducidos, enlaces o capítulos rotos). El español no se toca nunca.
+3. **Subtítulos** y, donde toca, **doblaje**.
+
+| Idioma | `modo` | Título y descripción | Subtítulos | Audio doblado |
 |---|---|---|---|---|
-| Francés, chino simplificado, hindi | ✅ se sube solo | ✅ se sube solo | 📨 Telegram, a mano | — |
-| Inglés, portugués (Brasil), árabe | (YouTube) | (YouTube) | (YouTube) | — |
+| Francés, chino simplificado, hindi | `completo` | ✅ solo (nuevo o corregido) | ✅ solo | 📨 Telegram, a mano |
+| Indonesio, ruso | `texto` | ✅ solo (nuevo o corregido) | ✅ solo | (YouTube, si puede) |
+| Inglés, portugués (Brasil), árabe | `titulos` | ✅ solo si faltan o tienen errores | (YouTube) | (YouTube) |
 
-Las miniaturas por idioma están apagadas (`"portadas": false`): Juan las saca por su cuenta. Con `true` vuelven
-(texto borrado con Gemini visión y repintado en cada idioma) y llegan en un ZIP a Telegram.
-
-El audio doblado y las miniaturas por idioma **no tienen API**: YouTube solo deja subirlos en Studio. Llegan a
-Telegram listos, con los pasos exactos (un ZIP pequeño con las miniaturas y cada audio aparte).
-
-Se cambia por idioma en `config.json`: `"modo": "completo"` o `"solo_portada"`, y `"yt"` con el código que usa
-YouTube (`zh-Hans` para el chino simplificado).
+El audio doblado **no tiene API**: YouTube solo deja subirlo en Studio. Llega a Telegram con los pasos.
+Las miniaturas por idioma están apagadas (`"portadas": false`).
 
 ## Cómo funciona
 

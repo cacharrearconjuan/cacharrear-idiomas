@@ -5,13 +5,15 @@ import re
 from . import ia
 
 NOMBRES = {"en": "English (United States)", "pt-BR": "Brazilian Portuguese", "ar": "Modern Standard Arabic",
-           "fr": "French (France)", "zh-CN": "Simplified Chinese (Mainland China)", "hi": "Hindi (Devanagari script)"}
+           "fr": "French (France)", "zh-CN": "Simplified Chinese (Mainland China)", "hi": "Hindi (Devanagari script)",
+           "id": "Indonesian", "ru": "Russian"}
 URL = re.compile(r"https?://[^\s<>\"'«»（）\[\]{}]+")
 CAPITULO = re.compile(r"^\s*\(?(\d{1,2}:)?\d{1,2}:\d{2}\)?", re.M)
 
 
 # Letras propias de cada escritura: una traducción al chino, al hindi o al árabe tiene que llevarlas
-ESCRITURA = {"zh-CN": r"[\u3400-\u9fff]", "hi": r"[\u0900-\u097f]", "ar": r"[\u0600-\u06ff]"}
+ESCRITURA = {"zh-CN": r"[\u3400-\u9fff]", "hi": r"[\u0900-\u097f]", "ar": r"[\u0600-\u06ff]",
+             "ru": r"[\u0400-\u04ff]"}
 
 
 def _limpio(t):
@@ -100,27 +102,114 @@ def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
                "{\"titulo\": \"...\", \"descripcion\": \"...\"}")
     contenido = (f"Target language: {NOMBRES.get(c, c)} ({c})\n\n<titulo>\n" + titulo + "\n</titulo>\n\n<descripcion>\n"
                  + (descripcion or "") + "\n</descripcion>")
-    urls = _urls(descripcion)
-    capitulos = _capitulos(descripcion)
+    x = ia.pedir(conf, sistema, contenido, validar=lambda x: _valida(c, x, titulo, descripcion), max_tokens=12000,
+                 registro=registro)
+    return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip()}
+
+
+def problema(idioma, x, titulo, descripcion):
+    """"" si la traducción {titulo, descripcion} vale para YouTube; si no, el motivo."""
+    try:
+        _valida(idioma, x, titulo, descripcion)
+        return ""
+    except ia.FalloIA as ex:
+        return str(ex)
+
+
+def _valida(c, x, titulo, descripcion):
+    """Lo que tiene que cumplir cualquier título y descripción traducidos (si no, FalloIA y se pide otra vez)."""
+    t = " ".join(str((x or {}).get("titulo") or "").split())
+    if not t or len(t) > 100:
+        raise ia.FalloIA("título vacío o de más de 100 caracteres")
+    desc = str(x.get("descripcion") or "")
+    if descripcion and not desc.strip():
+        raise ia.FalloIA("descripción vacía")
+    if len(desc.strip().encode("utf-8")) > 5000:   # (en chino, hindi o árabe, cada letra son 2-3 bytes)
+        raise ia.FalloIA("descripción de más de 5000 bytes")
+    urls, d_urls = _urls(descripcion), _urls(desc)
+    if d_urls != urls:                          # ni uno de menos ni uno inventado
+        raise ia.FalloIA(f"enlaces distintos ({len(urls - d_urls)} faltan, {len(d_urls - urls)} sobran)")
+    if _capitulos(desc) != _capitulos(descripcion):   # los mismos capítulos, en el mismo orden
+        raise ia.FalloIA("los capítulos no coinciden")
+    mala = motivo_mala(c, t, desc, titulo, descripcion)   # (p. ej., el título en chino… en español)
+    if mala:
+        raise ia.FalloIA(mala)
+
+
+def revisar(conf, idioma, titulo, descripcion, actual, registro=print):
+    """Revisa una traducción que ya está en YouTube (la de su doblaje automático, o una anterior). None si está
+    bien; si tiene errores de verdad, {titulo, descripcion} corregidos. Si ni la revisión sale, None (no se toca)."""
+    mal = problema(idioma, {"titulo": actual.get("title"), "descripcion": actual.get("description")}, titulo,
+                   descripcion)
+    if mal:                                     # (otro idioma, enlaces o capítulos rotos…): traducción nueva
+        registro(f"[traducir] {idioma}: la de YouTube no vale ({mal}): la rehago")
+        return _metadatos_uno(conf, titulo, descripcion, idioma, registro)
+    sistema = ("You are a strict reviewer of YouTube title and description translations for a Spanish tech channel "
+               "(PS5 scene, Windows, Fire TV, home servers). Compare the Spanish original with the current " +
+               NOMBRES.get(idioma, idioma) + " translation. Report ONLY real errors: wrong meaning, missing or added "
+               "content, untranslated Spanish text, technical names that were translated or misspelled (keep: " +
+               _glosario(conf) + "), unnatural or machine-sounding phrasing that a native viewer would notice, or a "
+               "title that is not catchy at all. Style preferences are NOT errors. If there are no real errors, "
+               "reply {\"errores\": []}. Otherwise reply with the corrected full translation, keeping every URL, "
+               "chapter timestamp and hashtag exactly as in the original, title max 100 characters: "
+               "{\"errores\": [\"...\"], \"titulo\": \"...\", \"descripcion\": \"...\"}. Reply only with JSON.")
+    contenido = (f"Language: {NOMBRES.get(idioma, idioma)} ({idioma})\n\n<original_titulo>\n{titulo}\n"
+                 f"</original_titulo>\n<original_descripcion>\n{descripcion or ''}\n</original_descripcion>\n\n"
+                 f"<actual_titulo>\n{actual.get('title') or ''}\n</actual_titulo>\n<actual_descripcion>\n"
+                 f"{actual.get('description') or ''}\n</actual_descripcion>")
 
     def validar(x):
-        t = " ".join(str((x or {}).get("titulo") or "").split())
-        if not t or len(t) > 100:
-            raise ia.FalloIA("título vacío o de más de 100 caracteres")
-        desc = str(x.get("descripcion") or "")
-        if descripcion and not desc.strip():
-            raise ia.FalloIA("descripción vacía")
-        if len(desc.strip().encode("utf-8")) > 5000:   # (en chino, hindi o árabe, cada letra son 2-3 bytes)
-            raise ia.FalloIA("descripción de más de 5000 bytes")
-        if _urls(desc) != urls:                     # ni uno de menos ni uno inventado
-            raise ia.FalloIA(f"enlaces distintos ({len(urls - _urls(desc))} faltan, {len(_urls(desc) - urls)} sobran)")
-        if _capitulos(desc) != capitulos:           # los mismos capítulos, en el mismo orden
-            raise ia.FalloIA("los capítulos no coinciden")
-        mala = motivo_mala(c, t, desc, titulo, descripcion)   # (p. ej., el título en chino… en español)
-        if mala:
-            raise ia.FalloIA(mala)
-    x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro)
-    return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip()}
+        if not isinstance((x or {}).get("errores"), list):
+            raise ia.FalloIA("sin «errores»")
+        if x["errores"]:
+            _valida(idioma, x, titulo, descripcion)
+    try:
+        x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro)
+    except ia.FalloIA as ex:
+        registro(f"[traducir] {idioma}: no se pudo revisar ({str(ex)[:80]}): se deja como está")
+        return None
+    if not x["errores"]:
+        return None
+    registro(f"[traducir] {idioma}: {len(x['errores'])} error(es) en la traducción de YouTube: la corrijo")
+    return {"titulo": " ".join(str(x["titulo"]).split()), "descripcion": str(x["descripcion"]).strip(),
+            "errores": [str(e)[:200] for e in x["errores"]][:5]}
+
+
+def corregir_espanol(conf, lista, registro=print):
+    """La transcripción en español, revisada antes de nada (ortografía, tildes, puntuación, nombres técnicos): es la
+    base de los subtítulos en español, de las traducciones y, en YouTube, de su doblaje automático. Devuelve la lista
+    con los textos corregidos; lo que no sale bien se queda como estaba (nunca falla)."""
+    sistema = ("You proofread the automatic Spanish (Spain) transcription of a tech YouTube video (PS5 scene, Windows, "
+               "Fire TV, home servers). For each line fix ONLY: spelling, accents, punctuation, capitalization and "
+               "misheard technical names (correct spellings: " + _glosario(conf) + "). Never change the meaning, never "
+               "summarize, merge or split lines, never translate, keep colloquial Spanish as spoken. Reply only with "
+               "JSON: {\"frases\": [{\"id\": 1, \"texto\": \"...\"}]} with every id.")
+    tam = int(conf["ia"].get("frases_por_tanda", 65))
+    nuevo = {}
+    for k in range(0, len(lista), tam):
+        fs = lista[k:k + tam]
+        contenido = "\n".join(f"[{f['id']}] {f['texto']}" for f in fs)
+
+        def validar(o):
+            if not isinstance((o or {}).get("frases"), list):
+                raise ia.FalloIA("sin «frases»")
+        try:
+            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+        except ia.FalloIA as ex:
+            registro(f"[español] {len(fs)} frases sin revisar ({str(ex)[:80]})")
+            continue
+        orig = {f["id"]: f["texto"] for f in fs}
+        for x in o["frases"]:
+            if not isinstance(x, dict) or not str(x.get("id", "")).isdigit() or int(x["id"]) not in orig:
+                continue
+            t = " ".join(str(x.get("texto") or "").split())
+            o_t = orig[int(x["id"])]
+            # Una corrección, no otra frase: longitud parecida y sigue siendo español (no traducida)
+            if t and 0.6 <= len(t) / max(1, len(o_t)) <= 1.6:
+                nuevo[int(x["id"])] = t
+    cambiadas = sum(1 for f in lista if nuevo.get(f["id"], f["texto"]) != f["texto"])
+    registro(f"[español] transcripción revisada: {cambiadas} de {len(lista)} frases corregidas")
+    return [dict(f, texto=nuevo.get(f["id"], f["texto"])) for f in lista]
 
 
 def _capitulos(texto):

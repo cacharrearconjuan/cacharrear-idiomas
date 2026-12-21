@@ -282,8 +282,6 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
         return None
     idiomas = [c for c in (idiomas or todos)] or todos
-    if not conf.get("portadas", True):              # sin portadas, los «solo portada» no tienen nada que hacer
-        idiomas = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") == "completo"]
     carpeta = os.path.join(trabajo, "tmp", yt_id)
     salida = os.path.join(trabajo, "salida", yt_id)
     shutil.rmtree(carpeta, ignore_errors=True)
@@ -307,30 +305,43 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                                                         actualizado=iso(ahora())))
         entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
         return False
-    # Completos (texto, subtítulos y doblaje) y «solo portada» (los que YouTube ya dobla solo)
-    completos = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") == "completo"]
-    # Títulos: no se traducen los idiomas que ya tienen traducción en YouTube (la suya o una de Juan)
+    # 1.º El español: la transcripción revisada es la base de todo (subtítulos en español, traducciones y, en
+    # YouTube, su doblaje y traducción automáticos)
+    esp = conf.get("espanol") or {}
+    if esp.get("corregir", True):
+        frases = traducir.corregir_espanol(conf, frases, registro)
+    if esp.get("subir_subtitulos", True):
+        with open(os.path.join(salida, "subtitulos_es.srt"), "w", encoding="utf-8") as f:
+            f.write(traducir.srt(frases, [x["texto"] for x in frases]))
+    # 2.º Títulos y descripciones en todos los idiomas: los que no hay, nuevos; los que ya están en YouTube (los de su
+    # doblaje automático o de antes), revisados y corregidos solo si tienen errores de verdad
+    con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
     try:
         info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf) or {}
     except youtube.FalloYouTube:
         info = {}
-    ya = {}
-    for k, d in (info.get("_textos") or {}).items():
-        ya[youtube_edicion.normal(k)] = d
-    con_titulo = []
-    for c in completos:
+    ya = {youtube_edicion.normal(k): d for k, d in (info.get("_textos") or {}).items()}
+    nuevos, meta, corregir = [], {}, {}
+    for c in idiomas:
         d = ya.get(youtube_edicion.normal(conf["idiomas"][c].get("yt") or c))
         if d is None:
-            con_titulo.append(c)
-        elif traducir.motivo_mala(c, d["title"], d["description"], v["titulo"], v["descripcion"]):
-            registro(f"[procesar] {c}: la traducción del título en YouTube está mal: la rehago")
-            con_titulo.append(c)
-    meta = traducir.metadatos(conf, v["titulo"], v["descripcion"], con_titulo, registro) if con_titulo else {}
-    for c in con_titulo:
+            nuevos.append(c)
+            continue
+        r = traducir.revisar(conf, c, v["titulo"], v["descripcion"], d, registro)
+        if r:
+            meta[c] = {"titulo": r["titulo"], "descripcion": r["descripcion"]}
+            # (huella de lo que había: si alguien lo cambia en Studio mientras tanto, no se pisa)
+            corregir[c] = youtube_edicion.huella(d)
+            avisos.append(f"{conf['idiomas'][c]['nombre']}: título o descripción de YouTube corregidos ("
+                          + "; ".join(r.get("errores") or [])[:160] + ")")
+    if nuevos:
+        meta.update(traducir.metadatos(conf, v["titulo"], v["descripcion"], nuevos, registro))
+    for c in nuevos:
         if c not in meta:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin título ni descripción (Gemini no respondió bien)")
+    # 3.º Subtítulos (y doblaje) de los idiomas que no hace YouTube
     textos, doblados = {}, []
-    for c in completos:
+    for c in con_texto:
         try:
             textos[c] = traducir.frases(conf, frases, c, registro)   # (None en las que no salieron)
             with open(os.path.join(salida, f"subtitulos_{c}.srt"), "w", encoding="utf-8") as f:
@@ -341,7 +352,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
                               ".srt y sin doblar)")
         except ia.FalloIA as ex:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin subtítulos ({str(ex)[:80]})")
-    for c in completos:
+    for c in con_texto:
         if not conf["idiomas"][c].get("doblar") or c not in textos:
             continue
         try:
@@ -361,11 +372,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
         except Exception as ex:  # noqa: BLE001 (sin portadas, el resto del paquete vale igual)
             hechas, prompts_txt = {}, ""
             avisos.append(f"Sin portadas ({type(ex).__name__}: {red.sin_urls(ex)[:100]})")
-    if completos and not textos:
+    if con_texto and not textos:
         _fallo(yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
-        return False
-    if not textos and not hechas:
-        _fallo(yt_id, ruta_estado, "no salió nada (ni subtítulos ni portadas)", conf, registro)
         return False
     # Antes de entregar nada (y de que el artefacto, que es público, lo suba): ¿sigue siendo público?
     vs = youtube.videos(youtube.token_acceso(), [yt_id])
@@ -379,7 +387,9 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, limpia_url="", a_m
     # Lo que necesita el paso siguiente («publicar»: sube a YouTube lo que tiene API y manda a Telegram el resto)
     with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
         json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": idiomas, "completos": sorted(textos),
-                   "doblados": sorted(doblados), "portadas": sorted(hechas), "avisos": avisos}, f, ensure_ascii=False)
+                   "doblados": sorted(doblados), "portadas": sorted(hechas), "corregir": corregir,
+                   "espanol": os.path.exists(os.path.join(salida, "subtitulos_es.srt")), "avisos": avisos},
+                  f, ensure_ascii=False)
 
     def final(x):
         # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
@@ -407,7 +417,9 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
     avisos = list(info.get("avisos") or [])
     hecho = {"titulos": [], "subtitulos": []}
     if conf.get("publicar_en_youtube", True):
-        hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro)
+        hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro,
+                                             idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
+                                             espanol=bool(info.get("espanol")))
         avisos += av
         for a in av:                                # (el vídeo es público: los avisos también van al registro)
             registro(f"[publicar] aviso: {a}")
@@ -420,7 +432,7 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
 
     def final(x):
         pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
-        for k in ("titulos", "subtitulos"):
+        for k in ("espanol", "titulos", "corregidos", "subtitulos"):
             pub[k] = sorted(set(pub.get(k) or []) | set(hecho[k]))
         x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()))
         if not ok:

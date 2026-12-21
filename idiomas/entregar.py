@@ -140,10 +140,14 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
     lineas = [f"🌍 🔧 Idiomas de «{info['titulo']}»"]
     if enlace_artefacto:                            # (lo primero: si algún archivo no llega, está ahí)
         lineas.append(f"Todo el paquete (7 días): {enlace_artefacto}")
-    if hecho.get("titulos") or hecho.get("subtitulos"):
-        lineas += ["", "✅ Ya subido solo a YouTube:"]
+    if any(hecho.get(k) for k in ("espanol", "titulos", "corregidos", "subtitulos")):
+        lineas += ["", "✅ Ya en YouTube, solo:"]
+        if hecho.get("espanol"):
+            lineas.append("  · Subtítulos en español revisados (base del doblaje y la traducción de YouTube)")
         if hecho.get("titulos"):
             lineas.append("  · Títulos y descripciones: " + ", ".join(nombres[c] for c in hecho["titulos"]))
+        if hecho.get("corregidos"):
+            lineas.append("  · Corregidos (tenían errores): " + ", ".join(nombres[c] for c in hecho["corregidos"]))
         if hecho.get("subtitulos"):
             lineas.append("  · Subtítulos: " + ", ".join(nombres[c] for c in hecho["subtitulos"]))
     # Texto que no se pudo subir solo: va en el ZIP para hacerlo a mano
