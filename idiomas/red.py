@@ -84,4 +84,24 @@ def sin_urls(texto):
     """Quita de un mensaje de error las direcciones enteras (las de googlevideo llevan la IP de casa y
     firmas): deja solo el nombre del servidor. Para Telegram, el estado y los registros públicos."""
     t = re.sub(r"https?://([^/\s)\]]+)[^\s)\]]*", r"\1/…", str(texto))
-    return re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "x.x.x.x", t)
+    t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "x.x.x.x", t)
+    return IPV6.sub(lambda m: "x:x::x" if _es_ipv6(m.group(0)) else m.group(0), t)
+
+
+# IPv6 (la de casa también puede salir así): candidatos de cifras hex y «:», que luego mira _es_ipv6
+IPV6 = re.compile(r"(?<![0-9A-Za-z.])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:])")
+
+
+def _es_ipv6(t):
+    """¿Una IPv6 de verdad? Grupos de 1-4 cifras hex, con «::» o al menos 4 grupos. Nunca una hora o un tiempo de
+    capítulo («00:00:00», «01:23:45») ni «archivo.py:123:»."""
+    if t.count(":") < 2 or ":::" in t:
+        return False
+    grupos = t.split(":")
+    if any(len(g) > 4 for g in grupos):
+        return False
+    if "::" in t:
+        return t.count("::") == 1 and sum(1 for g in grupos if g) >= 1
+    if not all(grupos) or len(grupos) < 4:
+        return False
+    return not re.fullmatch(r"\d{1,2}(?::\d{2}){1,3}", t)

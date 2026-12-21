@@ -134,10 +134,16 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
             lineas.append("  · Corregidos (tenían errores): " + ", ".join(nombres[c] for c in hecho["corregidos"]))
         if hecho.get("subtitulos"):
             lineas.append("  · Subtítulos: " + ", ".join(nombres[c] for c in hecho["subtitulos"]))
+    if hecho.get("espanol_ya_estaba"):
+        lineas += ["", "ℹ️ Ya existía una pista manual en español en Studio; no se ha tocado por seguridad."]
+    if hecho.get("subtitulos_ya_estaban"):
+        lineas.append("ℹ️ Ya había subtítulos manuales (no se han tocado) en: "
+                      + ", ".join(nombres.get(c, c) for c in hecho["subtitulos_ya_estaban"]))
     # Texto que no se pudo subir solo: va en el ZIP para hacerlo a mano
     sin_sub = [c for c in completos if c not in (hecho.get("subtitulos") or [])
+               and c not in (hecho.get("subtitulos_ya_estaban") or [])
                and os.path.exists(os.path.join(salida, f"subtitulos_{c}.srt"))]
-    es_sin_subir = bool(info.get("espanol") and not hecho.get("espanol")
+    es_sin_subir = bool(info.get("espanol") and not hecho.get("espanol") and not hecho.get("espanol_ya_estaba")
                         and os.path.exists(os.path.join(salida, "subtitulos_es.srt")))
     a_mano = []
     if es_sin_subir:

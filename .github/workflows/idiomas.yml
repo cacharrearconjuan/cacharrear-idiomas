@@ -37,8 +37,8 @@ jobs:
       contents: write                     # solo para guardar la rama «estado»
     env:
       PYTHONUNBUFFERED: "1"
-    # Los secretos, solo en los pasos que los usan (toca y procesar): ni la acción de Tailscale ni la de subir el
-    # artefacto los ven
+    # Los secretos, solo en los pasos que los usan (toca, procesar y publicar; la clave de edición, solo en publicar):
+    # ni la acción de Tailscale ni la de subir el artefacto los ven
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: Traer el estado
@@ -97,7 +97,6 @@ jobs:
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
           A_MANO: ${{ steps.toca.outputs.a_mano }}
-          OCULTO: ${{ steps.toca.outputs.oculto }}
           GH_TOKEN: ${{ github.token }}   # (para guardar ya el «procesando» en la rama estado)
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -109,29 +108,32 @@ jobs:
         run: |
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
-          python -m idiomas procesar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
+          python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
       # El único paso con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
       # subtítulos, y manda a Telegram solo lo que no tiene API (el audio doblado). Ni Gemini, ni Groq, ni yt-dlp,
       # ni Tailscale ven esta clave; y si procesar no dejó paquete, ni arranca. Antes de usarla: el código de este
       # paso es el del repo, sin tocar (si algo de los pasos anteriores lo hubiera cambiado, no se publica), y
-      # Python en modo aislado (-I: sin PYTHONPATH ni nada del entorno que hayan podido dejar los pasos anteriores)
+      # Python en modo aislado (-I: sin PYTHONPATH ni nada del entorno que hayan podido dejar los pasos anteriores;
+      # -B y sin __pycache__: nada compilado que hayan dejado ellos)
       - name: Publicar en YouTube y avisar
         if: steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/publicar.json') != ''
         timeout-minutes: 20
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
-          OCULTO: ${{ steps.toca.outputs.oculto }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if [ -n "$(git status --porcelain -- idiomas herramientas config.json requirements.txt .github)" ]; then
-            echo "::error::El código cambió durante el trabajo: no publico nada"; exit 1
+          # (en todo el repo, también lo ignorado: solo pueden estar el estado y el paquete, nada más)
+          rm -rf idiomas/__pycache__ herramientas/__pycache__
+          raros=$(git status --porcelain --ignored | grep -vE '^!! (_estado|trabajo)/$' || true)
+          if [ -n "$raros" ]; then
+            echo "::error::El repo cambió durante el trabajo: no publico nada"; echo "$raros" | cut -c1-120; exit 1
           fi
-          python -I -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
-            publicar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo
+          python -B -I -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
+            publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo
       # (De un vídeo oculto, nunca: el artefacto es público)
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
         if: always() && steps.toca.outputs.video != '' && steps.toca.outputs.oculto != '1' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
@@ -164,11 +166,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      # (sin ffmpeg: el diagnóstico no lo usa; sí lo último de yt-dlp y edge-tts, como en la ronda)
       - name: Instalar
-        timeout-minutes: 25
+        timeout-minutes: 15
         run: |
           python -m pip install -q -r requirements.txt
-          bash herramientas/instalar.sh
+          python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
         continue-on-error: true

@@ -45,6 +45,7 @@ def main():
             if not vid:
                 entregar.mandar("🌍 Para procesar hace falta el enlace o el id del vídeo.")
             else:
+              try:
                 vs = youtube.videos(youtube.token_acceso(), [vid])
                 v = vs[0] if vs else None
                 motivo = youtube.motivo_no_vale(v, conf, a_mano=True, permitir_oculto=True)
@@ -57,6 +58,10 @@ def main():
                     principal.enmascarar(vid)
                     principal.enmascarar(v["titulo"])
                     print("[toca] vídeo oculto pedido a mano: modo discreto (ni id ni título en el registro)")
+              except Exception as ex:  # noqa: BLE001 (un pedido puede ser un vídeo oculto: ni traza ni datos)
+                print(f"[toca] fallo al mirar el vídeo pedido ({type(ex).__name__})")
+                entregar.mandar(f"⚠️ 🌍 No he podido mirar el vídeo pedido ({type(ex).__name__}). Pídelo otra vez.")
+                sys.exit(1)
             principal.salida_github("video", "_oculto" if oculto else vid)
             principal.salida_github("a_mano", "1" if vid else "")
             principal.salida_github("oculto", "1" if oculto else "0")

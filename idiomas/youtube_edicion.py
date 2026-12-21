@@ -50,8 +50,8 @@ def token_acceso():
         j = {}
     if not r.ok or not j.get("access_token"):
         raise FalloEdicion(f"no se pudo renovar el acceso de edición ({j.get('error') or r.error or r.status})")
-    if "youtube.force-ssl" not in str(j.get("scope", "youtube.force-ssl")):
-        raise FalloEdicion("la clave de edición no tiene el permiso youtube.force-ssl")
+    if "youtube.force-ssl" not in str(j.get("scope") or ""):   # (sin «scope» en la respuesta, tampoco vale)
+        raise FalloEdicion("El token de edición no incluye permiso youtube.force-ssl (scope vacío o insuficiente)")
     return j["access_token"]
 
 
@@ -164,7 +164,7 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print, corregir=No
                 continue
         if not t:                                   # (sin traducción: ya lo avisó procesar)
             continue
-        if len(t) > 100 or len(d.encode("utf-8")) > 5000:
+        if len((t or "").encode("utf-16-le")) // 2 > 100 or len(d.encode("utf-8")) > 5000:   # (como cuenta YouTube)
             avisos.append(f"{x.get('nombre', c)}: título o descripción no válidos para YouTube (sin subir)")
             continue
         if clave is not None:
@@ -229,12 +229,13 @@ def _tiene(pistas, yt):
 
 
 def publicar_subtitulo(acceso, yt_id, yt, ruta_srt, pistas=None, registro=print):
-    """Sube un .srt como pista de `yt` (si no la hay ya). True si la pista está (subida ahora o de antes)."""
+    """Sube un .srt como pista de `yt` (si no la hay ya). "subido" si la sube ahora, "ya_estaba" si ya había una
+    pista manual de ese idioma (no se toca), "error" si no se pudo; FalloEdicion si YouTube la rechaza."""
     if not str(yt or "").strip():
         raise FalloEdicion("pista sin idioma")
     pistas = _pistas(acceso, yt_id) if pistas is None else pistas
     if _tiene(pistas, yt):
-        return True
+        return "ya_estaba"
     with open(ruta_srt, "rb") as f:
         srt = f.read()
     limite = "----idiomas" + os.urandom(12).hex()
@@ -249,11 +250,13 @@ def publicar_subtitulo(acceso, yt_id, yt, ruta_srt, pistas=None, registro=print)
     for intento in range(2):
         r = _pedir(acceso, "POST", url, yt_id, datos=cuerpo,
                    cabeceras={"Content-Type": f"multipart/related; boundary={limite}"}, timeout=180)
-        if r.ok or r.status == 409:                 # (409 captionExists: ya estaba)
-            return True
+        if r.ok:
+            return "subido"
+        if r.status == 409:                         # (409 captionExists: ya estaba)
+            return "ya_estaba"
         if r.status == 0 and intento == 0:          # ¿entró aunque la red cortara? Mirar antes de repetir
             if _tiene(_pistas(acceso, yt_id), yt):
-                return True
+                return "subido"
             continue
         motivo = ""
         try:
@@ -261,7 +264,13 @@ def publicar_subtitulo(acceso, yt_id, yt, ruta_srt, pistas=None, registro=print)
         except (ValueError, AttributeError, IndexError):
             pass
         raise FalloEdicion(f"YouTube no aceptó los subtítulos {yt} ({motivo or r.error or r.status})")
-    return False
+    return "error"
+
+
+def vacio():
+    """Lo que devuelve publicar() cuando no se ha hecho nada."""
+    return {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": [],
+            "espanol_ya_estaba": [], "subtitulos_ya_estaban": []}
 
 
 CUOTA = "Cuota diaria de YouTube agotada: lo que falta se queda sin subir (pídelo a mano mañana)"
@@ -275,9 +284,10 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
              permitir_oculto=False):
     """1.º los subtítulos en español revisados (si el vídeo no tiene ya unos manuales en español); 2.º títulos y
     descripciones de `idiomas` (nuevos o corregidos); 3.º subtítulos de `completos`. Devuelve ({"espanol": [...],
-    "titulos": [nuevos], "corregidos": [...], "subtitulos": [...], "ya_estaban": [...]}, [avisos]). Nunca lanza: lo
-    que falla va a avisos. Con la cuota del día agotada, para ahí."""
-    hecho = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": []}
+    "titulos": [nuevos], "corregidos": [...], "subtitulos": [...], "ya_estaban": [...], "espanol_ya_estaba": [...],
+    "subtitulos_ya_estaban": [...]}, [avisos]). Nunca lanza: lo que falla va a avisos. Con la cuota del día agotada,
+    para ahí."""
+    hecho = vacio()
     avisos = []
     idiomas = list(idiomas or completos)
     nombres = {c: x.get("nombre", c) for c, x in conf["idiomas"].items()}
@@ -289,8 +299,11 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
         if espanol and os.path.exists(srt_es):
             es = (conf.get("espanol") or {}).get("yt") or sn.get("defaultLanguage") or "es-ES"
             try:
-                if publicar_subtitulo(acceso, yt_id, es, srt_es, pistas, registro):
+                r = publicar_subtitulo(acceso, yt_id, es, srt_es, pistas, registro)
+                if r == "subido":
                     hecho["espanol"].append("es")
+                elif r == "ya_estaba":              # (una pista manual en español: no se toca)
+                    hecho["espanol_ya_estaba"].append("es")
             except FalloEdicion as ex:
                 if _sin_cuota(ex):
                     return hecho, avisos + [CUOTA]
@@ -298,8 +311,11 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
         ruta = os.path.join(salida, "titulos_y_descripciones.json")
         meta = {}
         if os.path.exists(ruta):
-            with open(ruta, encoding="utf-8") as f:
-                meta = {c: m for c, m in json.load(f).items() if c in idiomas}
+            try:
+                with open(ruta, encoding="utf-8") as f:
+                    meta = {c: m for c, m in json.load(f).items() if c in idiomas}
+            except (ValueError, OSError, AttributeError) as ex:
+                raise FalloEdicion(f"no se pudo leer titulos_y_descripciones.json ({type(ex).__name__})") from None
         for c in idiomas:                           # (sin texto nuevo porque ya lo tenía: también se cuenta)
             meta.setdefault(c, {})
         try:
@@ -316,8 +332,11 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
             if not os.path.exists(srt):
                 continue
             try:
-                if publicar_subtitulo(acceso, yt_id, conf["idiomas"][c].get("yt") or c, srt, pistas, registro):
+                r = publicar_subtitulo(acceso, yt_id, conf["idiomas"][c].get("yt") or c, srt, pistas, registro)
+                if r == "subido":
                     hecho["subtitulos"].append(c)
+                elif r == "ya_estaba":
+                    hecho["subtitulos_ya_estaban"].append(c)
             except FalloEdicion as ex:
                 if _sin_cuota(ex):
                     avisos.append(CUOTA)

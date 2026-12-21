@@ -2,8 +2,11 @@
 # Trae o guarda el estado en la rama «estado». Guarda historial (un commit por cambio) y, si otro
 # trabajo guardó entre medias (la ronda y un pedido a mano), mezcla los dos con herramientas/mezclar.py.
 #   bash herramientas/estado.sh traer
-#   bash herramientas/estado.sh guardar
+#   bash herramientas/estado.sh guardar          (hasta 10 intentos)
+#   bash herramientas/estado.sh guardar rapido   (hasta 3: la reserva a mitad de trabajo no espera tanto)
 set -euo pipefail
+MAX_INTENTOS=10
+[ "${2:-}" = "rapido" ] && MAX_INTENTOS=3
 REMOTO="${ESTADO_REMOTO:-https://x-access-token:${GH_TOKEN:-}@github.com/${GITHUB_REPOSITORY:-}.git}"   # (ESTADO_REMOTO: solo para pruebas)
 # Que git nunca se quede colgado 5 minutos (pasó 3 veces el 18-dic): corta si va a menos de 1 kB/s
 # durante 20 s, y cada orden tiene además su propio tope.
@@ -59,7 +62,7 @@ guardar() {
     git diff --cached --quiet && exit 0
   fi
   git commit -q -m "estado"
-  for i in $(seq 1 12); do
+  for i in $(seq 1 "$MAX_INTENTOS"); do
     if salida=$(timeout 90 git push -q origin HEAD:estado 2>&1); then
       cp estado.json .base.json
       exit 0

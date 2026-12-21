@@ -27,6 +27,21 @@ LATINAS_A_MIRAR = ("en", "fr", "id")
 HASHTAG = re.compile(r"(?<![A-Za-z0-9_#&/])(#[A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-z0-9_ÁÉÍÓÚÜÑáéíóúüñ]*)")
 PALABRA_LATINA = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*")
 _GLOSARIO = None
+# Siglas técnicas que se quedan en latino en cualquier idioma (una palabra española en mayúsculas, «TODO», «COMO»,
+# «CERO», no lo es)
+SIGLAS_TECNICAS = {"USB", "NAS", "OMV", "APK", "DNS", "BIOS", "UEFI", "SSD", "HDD", "HDMI", "PKG", "FPKG", "PC", "TV",
+                   "OS", "ISO", "RAM", "CPU", "GPU", "URL", "VPN", "IP", "SSH", "FPS", "HDR", "SDR", "LAN", "WAN", "LED",
+                   "APP", "API", "PDF", "ZIP", "RAR", "EXE", "BAT", "CMD", "PS4", "PS5", "UTF", "SRT", "M4A", "WAV",
+                   "ADB", "FTP", "LXC", "SMB", "NFS", "HEN", "IPTV", "VM", "SD", "AMD", "CFW", "ROM", "NAT", "NVME",
+                   "WIFI", "LTE", "VPS", "CDN", "TCP", "UDP", "HTTP", "HTTPS", "SSL", "TLS"}
+# Palabras de función del español: una frase que no lleva ninguna es un nombre propio o inglés («Grand Theft Auto
+# San Andreas», «Special thanks to…»), no español sin traducir
+FUNCION_ES = {"el", "la", "los", "las", "de", "del", "que", "con", "para", "por", "en", "y", "un", "una", "tu", "te",
+              "os", "es", "lo", "se", "al", "mi", "tus", "sus", "su", "no", "si", "más", "muy", "como", "pero"}
+# Español colado en una descripción en portugués de Brasil (palabras que en portugués se escriben de otra forma)
+MARCADORES_ES_PT = {"también", "después", "ahora", "aquí", "versión", "configuración", "archivo", "archivos",
+                    "pantalla", "carpeta", "enlace", "enlaces", "suscríbete", "herramienta", "herramientas",
+                    "siguiente"}
 
 
 def _palabras_glosario():
@@ -50,15 +65,32 @@ def _tecnica(palabra):
     cortas o del glosario: «PS5», «2.4b18», «GoldHEN», «DNS», «Payload Manager»). Una palabra española normal
     («Cómo», «INSTALAR») no lo es."""
     p = palabra.strip(".+_-")
-    if any(ch.isdigit() for ch in p) or p.lower() in _palabras_glosario():
-        return True
-    if p.isupper() and len(p) <= 4:
+    if any(ch.isdigit() for ch in p) or p.lower() in _palabras_glosario() or p.upper() in SIGLAS_TECNICAS and p.isupper():
         return True
     return any(ch.isupper() for ch in p[1:]) and any(ch.islower() for ch in p)
 
 
+def _id_int(val):
+    """El id de una frase como entero, o None («²».isdigit() es True y int("²") falla)."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.isascii() and val.isdigit():
+        return int(val)
+    return None
+
+
+def _largo_titulo_yt(t):
+    """Largo de un título como lo cuenta YouTube (en UTF-16: un emoji son 2)."""
+    return len((t or "").encode("utf-16-le")) // 2
+
+
 class Larga(ia.FalloIA):
-    """Título de más de 100 caracteres o descripción de más de 5000 bytes: se puede pedir que la acorte."""
+    """Título de más de 100 caracteres o descripción de más de 5000 bytes: se puede pedir que la acorte. Con
+    `parar`, ia.pedir no prueba otro modelo (se va directo a acortar ese borrador)."""
+
+    def __init__(self, msg, *, parar=False):
+        super().__init__(msg)
+        self.parar = parar
 
 
 def _limpio(t):
@@ -68,9 +100,9 @@ def _limpio(t):
     return CAPITULO.sub(" ", t)
 
 
-def en_su_idioma(idioma, texto, original=""):
+def en_su_idioma(idioma, texto, original="", minimo=0.2):
     """¿Está `texto` de verdad en `idioma`? En chino, hindi, árabe y ruso, al menos un 20 % de sus letras son de su
-    escritura, sin contar las palabras latinas que ya estaban en el original («PS5», «GoldHEN 2.4b18», «Payload
+    escritura (`minimo`; 35 % en descripciones), sin contar las palabras latinas técnicas que ya estaban en el original («PS5», «GoldHEN 2.4b18», «Payload
     Manager»: un título muy técnico no es «sin traducir»). En los demás, no es el original y, en inglés, francés e
     indonesio, no le quedan varias palabras que solo son españolas."""
     t = _limpio(texto)
@@ -80,7 +112,7 @@ def en_su_idioma(idioma, texto, original=""):
         t = PALABRA_LATINA.sub(lambda m: " " if m.group(0).lower() in del_original else m.group(0), t)
         letras = re.findall(r"[^\W\d_]", t)
         propias = len(re.findall(ESCRITURA[idioma], t))
-        return propias >= 2 and propias >= 0.2 * len(letras)
+        return propias >= 2 and propias >= minimo * len(letras)
     if " ".join(t.lower().split()) == " ".join(_limpio(original).lower().split()):
         return False
     if idioma in LATINAS_A_MIRAR:
@@ -90,16 +122,32 @@ def en_su_idioma(idioma, texto, original=""):
     return True
 
 
-def frases_sin_traducir(traduccion, original, minimo=30):
-    """Frases del original (de `minimo` letras o más, sin enlaces ni hashtags) que siguen tal cual en la traducción:
-    Gemini a veces deja en español el primer párrafo y traduce el resto."""
+def frases_sin_traducir(traduccion, original, minimo=20):
+    """Frases del original (de `minimo` letras o más y 3 palabras o más que no sean nombres técnicos, sin enlaces,
+    capítulos ni hashtags) que siguen tal cual en la traducción: Gemini a veces deja en español el primer párrafo y
+    traduce el resto. («Cacharrear con Juan» o «PlayStation 5 Slim» no cuentan: son nombres.)"""
     out = []
+    traduccion_n = " " + _norm_es(_limpio(traduccion)) + " "
     for linea in _limpio(original).splitlines():
         for frase in re.split(r"(?<=[.!?¡¿…])\s+", linea):
             f = " ".join(frase.split()).strip(" -–—·•✅👉🔥🚀💻")
-            if len(re.findall(r"[^\W\d_]", f)) >= minimo and f.lower() in " ".join(str(traduccion or "").split()).lower():
+            normales = [w for w in re.findall(r"[^\W\d_]+", f) if not _tecnica(w)]
+            if len(normales) < 3 or sum(len(w) for w in normales) < minimo:
+                continue
+            if not {w.lower() for w in normales} & (FUNCION_ES | SOLO_ESPANOL):   # (nombres propios o inglés)
+                continue
+            if " " + _norm_es(f) + " " in traduccion_n:
                 out.append(f)
     return out
+
+
+def _espanol_en_pt(texto):
+    """¿Una descripción en portugués de Brasil con español colado? (¿ ¡, o dos palabras que solo son españolas)."""
+    t = _limpio(texto)
+    if "¿" in t or "¡" in t:
+        return True
+    palabras = set(re.findall(r"[^\W\d_]+", t.lower()))
+    return len(palabras & MARCADORES_ES_PT) + (1 if "ñ" in t.lower() else 0) >= 2
 
 
 def motivo_mala(idioma, titulo, descripcion, titulo_es, descripcion_es):
@@ -107,11 +155,27 @@ def motivo_mala(idioma, titulo, descripcion, titulo_es, descripcion_es):
     if not en_su_idioma(idioma, titulo, titulo_es):
         return "el título no está traducido"
     if descripcion_es and len(re.findall(r"[^\W\d_]", _limpio(descripcion_es))) >= 40:
-        if not en_su_idioma(idioma, descripcion, descripcion_es):
+        if not en_su_idioma(idioma, descripcion, descripcion_es, minimo=0.35):
             return "la descripción no está traducida"
         if frases_sin_traducir(descripcion, descripcion_es):
             return "la descripción tiene frases en español"
+        if idioma == "pt-BR" and _espanol_en_pt(descripcion):
+            return "la descripción tiene español colado"
     return ""
+
+
+def _prosa(texto):
+    """Lo que hay que traducir de una descripción: sin enlaces, capítulos ni hashtags, y sin espacios."""
+    return re.sub(r"\s+", "", _limpio(texto))
+
+
+def recortada(idioma, descripcion, descripcion_es):
+    """¿Una descripción a la que le falta casi todo? (la prosa traducida, menos del 35 % de la española; en chino,
+    que es mucho más corto, menos del 15 %)."""
+    original = _prosa(descripcion_es)
+    if len(original) < 120 or len(str(descripcion or "").encode("utf-8")) > 3500:   # (ya va al límite de YouTube)
+        return False
+    return len(_prosa(descripcion)) < (0.15 if idioma == "zh-CN" else 0.35) * len(original)
 
 
 def _glosario(conf):
@@ -133,18 +197,27 @@ def _urls(texto):
     return out
 
 
-def metadatos(conf, titulo, descripcion, idiomas, registro=print):
+def metadatos(conf, titulo, descripcion, idiomas, registro=print, motivos=None):
     """{idioma: {"titulo", "descripcion"}}: un título natural y con gancho en cada idioma (≤ 100 caracteres) y la
     descripción entera (≤ 5000 bytes, el límite de YouTube), con los enlaces, los capítulos (00:00) y los hashtags
     intactos. Una llamada por idioma: con varios juntos, la respuesta podía llegar cortada. El idioma que falle se
-    queda fuera (con su aviso) y los demás siguen."""
+    queda fuera (con su aviso, y su motivo en `motivos`) y los demás siguen."""
     out = {}
     for c in idiomas:
         try:
             out[c] = _metadatos_uno(conf, titulo, descripcion, c, registro)
         except ia.FalloIA as ex:
             registro(f"[traducir] título y descripción en {c}: {ex}")
+            if motivos is not None:
+                motivos[c] = str(ex)
     return out
+
+
+def es_de_largo(motivo):
+    """¿El idioma falló por pasarse del largo de YouTube (aun acortado)? "titulo", "descripcion" o ""."""
+    if "5000 bytes" in str(motivo):
+        return "descripcion"
+    return "titulo" if "100 caracteres" in str(motivo) else ""
 
 
 # En estas escrituras cada letra (y cada marca que la acompaña) cuenta como carácter y ocupa 2-3 bytes: el hindi
@@ -179,9 +252,9 @@ def _metadatos_uno(conf, titulo, descripcion, c, registro=print):
     def validar(x):
         try:
             _valida(c, x, titulo, descripcion)
-        except Larga:
+        except Larga as ex:                         # bueno pero largo: directo a acortarlo (sin gastar más modelos)
             largo["x"] = x
-            raise
+            raise Larga(str(ex), parar=True) from None
     try:
         x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro,
                      modelos=_modelos_titulos(conf))
@@ -199,13 +272,31 @@ def _acortar(conf, c, borrador, titulo, descripcion, registro=print):
     d = str(borrador.get("descripcion") or "").strip()
     registro(f"[traducir] {c}: el borrador se pasa de largo ({len(t)} caracteres; {len(d.encode('utf-8'))} bytes): "
              "lo acorto")
+    meta = 75 if c in CORTO else 90
     sistema = ("You shorten a YouTube title and description that are already translated into " + NOMBRES.get(c, c) +
-               ". Too long: the title is " + str(len(t)) + " characters and the description is " +
-               str(len(d.encode("utf-8"))) + " bytes in UTF-8. Shorten ONLY the prose so the title is at most 90 "
-               "characters and the description at most 4500 bytes in UTF-8. Keep the same language, every URL, every "
-               "chapter timestamp line and every hashtag exactly as they are. Reply only with JSON: "
+               ". Too long: the title is " + str(_largo_titulo_yt(t)) + " characters and the description is " +
+               str(len(d.encode("utf-8"))) + " bytes in UTF-8. Shorten ONLY the prose so the title is at most " +
+               str(meta) + " characters and the description at most 4500 bytes in UTF-8. Keep the same language, "
+               "every URL, every chapter timestamp line and every hashtag exactly as they are. Reply only with JSON: "
                "{\"titulo\": \"...\", \"descripcion\": \"...\"}")
     contenido = f"<titulo>\n{t}\n</titulo>\n<descripcion>\n{d}\n</descripcion>"
+    try:
+        return ia.pedir(conf, sistema, contenido, validar=lambda x: _valida(c, x, titulo, descripcion),
+                        max_tokens=12000, registro=registro, modelos=_modelos_titulos(conf))
+    except ia.FalloIA as ex:
+        if c not in CORTO or "5000 bytes" not in str(ex) or ia.ESTADO["clave_mal"]:
+            raise
+    # 2.ª pasada (hindi, árabe, ruso, chino: 2-3 bytes por letra): con el presupuesto exacto que deja lo fijo
+    fijos = len("\n".join(sorted(_urls(descripcion)) + [m.group(0) for m in CAPITULO.finditer(descripcion or "")]
+                          + _hashtags(descripcion)).encode("utf-8"))
+    presupuesto = max(400, 4700 - fijos)
+    registro(f"[traducir] {c}: sigue largo; prosa ultrabreve (≤ {presupuesto} bytes)")
+    sistema = ("You shorten a YouTube description already translated into " + NOMBRES.get(c, c) + ". The links, "
+               "chapter timestamps and hashtags take " + str(fijos) + " bytes; ALL the remaining prose together must "
+               "take at most " + str(presupuesto) + " bytes in UTF-8 (very brief: one short sentence per chapter at "
+               "most). Keep the same language and every URL, chapter timestamp line and hashtag exactly as they are. "
+               "Title at most " + str(meta) + " characters. Reply only with JSON: {\"titulo\": \"...\", "
+               "\"descripcion\": \"...\"}")
     return ia.pedir(conf, sistema, contenido, validar=lambda x: _valida(c, x, titulo, descripcion), max_tokens=12000,
                     registro=registro, modelos=_modelos_titulos(conf))
 
@@ -214,9 +305,11 @@ def problema(idioma, x, titulo, descripcion):
     """"" si la traducción {titulo, descripcion} vale para YouTube; si no, el motivo."""
     try:
         _valida(idioma, x, titulo, descripcion)
-        return ""
     except ia.FalloIA as ex:
         return str(ex)
+    if recortada(idioma, (x or {}).get("descripcion"), descripcion):
+        return "la descripción está recortada (le falta casi todo)"
+    return ""
 
 
 def _valida(c, x, titulo, descripcion):
@@ -238,14 +331,17 @@ def _valida(c, x, titulo, descripcion):
     if mala:
         raise ia.FalloIA(mala)
     # El largo, lo último: así «bueno pero largo» (que se puede acortar) es de verdad bueno en todo lo demás
-    if len(t) > 100:
+    if _largo_titulo_yt(t) > 100:
         raise Larga("título de más de 100 caracteres")
     if len(desc.strip().encode("utf-8")) > 5000:   # (en chino, hindi o árabe, cada letra son 2-3 bytes)
         raise Larga("descripción de más de 5000 bytes")
 
 
 def _normal_cita(t):
-    return " ".join(str(t or "").lower().split())
+    t = unicodedata.normalize("NFC", str(t or "")).lower()
+    for a, b in (("«", '"'), ("»", '"'), ("“", '"'), ("”", '"'), ("‘", "'"), ("’", "'")):
+        t = t.replace(a, b)
+    return " ".join(t.split())
 
 
 def _errores_con_cita(errores, actual):
@@ -258,7 +354,7 @@ def _errores_con_cita(errores, actual):
             continue
         cita = _normal_cita(e.get("cita"))
         # (una cita de «de» o «the» siempre está: en latino, 4 letras como poco; en chino, hindi o árabe, 2)
-        minimo = 2 if re.search(r"[\u0600-\u06ff\u0900-\u097f\u3400-\u9fff]", cita) else 4
+        minimo = 2 if re.search(r"[\u0400-\u04ff\u0600-\u06ff\u0900-\u097f\u3400-\u9fff]", cita) else 4
         if len(cita) >= minimo and cita in texto:
             out.append(f"«{str(e.get('cita')).strip()[:60]}»: {str(e.get('motivo') or '').strip()[:120]}")
     return out
@@ -301,9 +397,9 @@ def revisar(conf, idioma, titulo, descripcion, actual, registro=print):
         if _errores_con_cita(x["errores"], actual):
             try:
                 _valida(idioma, x, titulo, descripcion)
-            except Larga:
+            except Larga as ex:                     # (que un modelo menor no lo dé luego por bueno con «[]»)
                 largo["x"] = x
-                raise
+                raise Larga(str(ex), parar=True) from None
     try:
         x = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=12000, registro=registro,
                      modelos=_modelos_titulos(conf))
@@ -339,10 +435,11 @@ def _es_correccion(original, corregida, glosario):
     traducida o reescrita)?"""
     if not corregida or not 0.6 <= len(corregida) / max(1, len(original)) <= 1.6:
         return False
-    if len(original) < 20:
-        return True
     a, b = _norm_es(original), _norm_es(corregida)
-    if difflib.SequenceMatcher(None, a, b).ratio() < 0.55:
+    parecido = difflib.SequenceMatcher(None, a, b).ratio()
+    if len(original) < 20:                      # (corta: basta un parecido menor, o que traiga un nombre técnico)
+        return parecido >= 0.45 or bool((set(b.split()) - set(a.split())) & glosario)
+    if parecido < 0.55:
         return False
     largas = [w for w in b.split() if len(w) >= 4]
     if not largas:
@@ -351,18 +448,34 @@ def _es_correccion(original, corregida, glosario):
     return sum(1 for w in largas if w in del_original or w in glosario) >= 0.5 * len(largas)
 
 
-def corregir_espanol(conf, lista, registro=print):
+def _puede_partir(conf, err):
+    """¿Vale la pena partir una tanda que no salió? No si no queda ningún modelo o Google está saturado."""
+    msg = str(err)
+    if "ningún modelo disponible" in msg or ia.ESTADO["clave_mal"]:
+        return False
+    # (el mensaje junta lo de cada modelo: solo no se parte si TODOS fallaron por saturación o cupo, no por tamaño)
+    partes = [p for p in msg.split("; ") if p.strip()]
+    if partes and all(any(k in p for k in ("HTTP 503", "cupo del día", "sin respuesta")) for p in partes):
+        return False
+    agotados = ia.ESTADO.get("agotados", set())
+    return any(m not in agotados for m in conf["ia"]["modelos_texto"])
+
+
+def corregir_espanol(conf, lista, registro=print, resumen=None):
     """La transcripción en español, revisada antes de nada (ortografía, tildes, puntuación, nombres técnicos): es la
     base de los subtítulos en español, de las traducciones y, en YouTube, de su doblaje automático. Devuelve la lista
-    con los textos corregidos; lo que no sale bien se queda como estaba (nunca falla)."""
+    con los textos corregidos; lo que no sale bien se queda como estaba (nunca falla). En `resumen` (dict), cuántas
+    tandas salieron y cuántas no ("ok", "fallo")."""
     sistema = ("You proofread the automatic Spanish (Spain) transcription of a tech YouTube video (PS5 scene, Windows, "
                "Fire TV, home servers). For each line fix ONLY: spelling, accents, punctuation, capitalization and "
                "misheard technical names (correct spellings: " + _glosario(conf) + "). Never change the meaning, never "
                "summarize, merge or split lines, never translate, keep colloquial Spanish as spoken. Reply only with "
                "JSON: {\"frases\": [{\"id\": 1, \"texto\": \"...\"}]} with every id.")
-    glosario = {w for g in conf.get("glosario_no_traducir") or [] for w in _norm_es(g).split()}
+    glosario = {w for g in conf.get("glosario_no_traducir") or [] for w in _norm_es(g).split()} - FUNCION_ES
     tam = int(conf["ia"].get("frases_por_tanda", 65))
     nuevo = {}
+    cuenta = resumen if resumen is not None else {}
+    cuenta.update(ok=0, fallo=0)
 
     def tanda(fs):
         ids = {f["id"] for f in fs}
@@ -372,28 +485,30 @@ def corregir_espanol(conf, lista, registro=print):
             xs = (o or {}).get("frases")
             if not isinstance(xs, list):
                 raise ia.FalloIA("sin «frases»")
-            vistos = {int(x["id"]) for x in xs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
-                      and str(x.get("texto") or "").strip()}
+            vistos = {_id_int(x.get("id")) for x in xs if isinstance(x, dict) and str(x.get("texto") or "").strip()}
             if len(ids & vistos) < 0.8 * len(ids):
                 raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
         try:
             o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
         except ia.FalloIA as ex:
-            if len(fs) > 8 and not ia.ESTADO["clave_mal"]:
+            if len(fs) > 8 and _puede_partir(conf, ex):
                 registro(f"[español] la tanda de {len(fs)} no salió ({str(ex)[:80]}); la parto en dos")
                 tanda(fs[:len(fs) // 2])
                 tanda(fs[len(fs) // 2:])
                 return
             registro(f"[español] {len(fs)} frases sin revisar ({str(ex)[:80]})")
+            cuenta["fallo"] += 1
             return
+        cuenta["ok"] += 1
         orig = {f["id"]: f["texto"] for f in fs}
         for x in o["frases"]:
-            if not isinstance(x, dict) or not str(x.get("id", "")).isdigit() or int(x["id"]) not in orig:
+            i = _id_int(x.get("id")) if isinstance(x, dict) else None
+            if i not in orig:
                 continue
             t = " ".join(str(x.get("texto") or "").split())
             # Una corrección, no otra frase: parecida en largo y en letras, y sigue siendo español (no traducida)
-            if _es_correccion(orig[int(x["id"])], t, glosario):
-                nuevo[int(x["id"])] = t
+            if _es_correccion(orig[i], t, glosario):
+                nuevo[i] = t
     for k in range(0, len(lista), tam):
         tanda(lista[k:k + tam])
     cambiadas = sum(1 for f in lista if nuevo.get(f["id"], f["texto"]) != f["texto"])
@@ -429,15 +544,14 @@ def frases(conf, lista, idioma, registro=print):
             xs = (o or {}).get("frases")
             if not isinstance(xs, list):
                 raise ia.FalloIA("sin «frases»")
-            vistos = {int(x.get("id")) for x in xs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
-                      and str(x.get("texto") or "").strip()}
+            vistos = {_id_int(x.get("id")) for x in xs if isinstance(x, dict) and str(x.get("texto") or "").strip()}
             if len(ids - vistos) > max(1, len(ids) // 10):
                 raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
             # Que estén de verdad en su idioma (una frase corta como «PS5» puede quedarse igual)
             orig = {f["id"]: f["texto"] for f in fs}
-            malas = [x for x in xs if isinstance(x, dict) and str(x.get("id", "")).isdigit()
-                     and int(x["id"]) in orig and len(re.findall(r"[^\W\d_]", orig[int(x["id"])])) >= 12
-                     and not en_su_idioma(idioma, str(x.get("texto") or ""), orig[int(x["id"])])]
+            malas = [x for x in xs if isinstance(x, dict) and _id_int(x.get("id")) in orig
+                     and len(re.findall(r"[^\W\d_]", orig[_id_int(x["id"])])) >= 12
+                     and not en_su_idioma(idioma, str(x.get("texto") or ""), orig[_id_int(x["id"])])]
             if len(malas) > max(1, len(fs) // 5):
                 raise ia.FalloIA(f"{len(malas)} frases sin traducir a {idioma}")
         try:
@@ -447,7 +561,7 @@ def frases(conf, lista, idioma, registro=print):
             # no sale se queda sin traducir (solo esas frases) y el idioma sigue
             if ia.ESTADO["clave_mal"]:
                 raise
-            if len(fs) > 8:
+            if len(fs) > 8 and _puede_partir(conf, ex):
                 registro(f"[traducir] {idioma}: la tanda de {len(fs)} no salió ({str(ex)[:80]}); la parto en dos")
                 tanda(fs[:len(fs) // 2])
                 tanda(fs[len(fs) // 2:])
@@ -456,8 +570,8 @@ def frases(conf, lista, idioma, registro=print):
             return
         for x in o["frases"]:
             t = " ".join(str((x or {}).get("texto") or "").split()) if isinstance(x, dict) else ""
-            if t and str(x.get("id", "")).isdigit():
-                out[int(x["id"])] = t
+            if t and _id_int(x.get("id")) is not None:
+                out[_id_int(x["id"])] = t
     for k in range(0, len(lista), tam):
         tanda(lista[k:k + tam])
     if lista and not out:

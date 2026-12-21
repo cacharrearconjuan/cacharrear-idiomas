@@ -5,9 +5,12 @@ pedido a mano, por ejemplo).
     python3 mezclar.py base.json mio.json suyo.json > mezclado.json
 
 base = lo que había al empezar; mio = lo que deja este trabajo; suyo = lo que hay ahora en la rama.
-Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave, «vistos» se
-junta (sin orden), igual que «idiomas», «doblados», «titulos» y «subtitulos», «actualizado» y «desde» se quedan con la fecha más reciente, «intentos» con el mayor, y
-un vídeo que uno de los dos dejó «hecho» sigue hecho (sin error ni reintento pendiente). En lo demás gana «mio».
+Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave; «vistos», «idiomas»,
+«doblados», «titulos», «subtitulos», «espanol» y «corregidos» se juntan (sin orden); «actualizado», «desde» y
+«pausa_descarga_hasta» se quedan con la fecha más reciente; «intentos», con el mayor. Un vídeo que uno de los dos
+dejó «hecho» (y no lo estaba) sigue hecho, sin error ni reintento pendiente; pero si ya estaba hecho y este trabajo
+lo está rehaciendo a mano, no se le pisa. Si dos trabajos reservan el mismo vídeo a la vez («procesando», cada uno
+con su trabajo_id), gana el que ya estaba en la rama y el otro se retira. En lo demás gana «mio».
 Si «mio» o «suyo» no se pueden leer, falla: un «{}» haría creer que el otro lo borró todo.
 """
 import json
@@ -17,8 +20,9 @@ FALTA = object()
 
 
 MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
-FECHAS_MAX = {"actualizado", "desde"}   # fechas ISO que solo avanzan
-LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "titulos", "subtitulos", "espanol", "corregidos"}   # sin orden: se suman
+FECHAS_MAX = {"actualizado", "desde", "pausa_descarga_hasta"}   # fechas ISO que solo avanzan
+LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "titulos", "subtitulos", "espanol", "corregidos",
+                   "espanol_ya_estaba", "subtitulos_ya_estaban"}   # sin orden: se suman
 
 
 def mezclar(base, mio, suyo, clave=None):
@@ -38,16 +42,23 @@ def mezclar(base, mio, suyo, clave=None):
         return res if res else FALTA
     if isinstance(mio, dict) and isinstance(suyo, dict):
         b = base if isinstance(base, dict) else {}
+        # Dos reservas a la vez del mismo vídeo: gana la que ya estaba en la rama (sin resucitar una colgada de antes)
+        if (mio.get("estado") == "procesando" and suyo.get("estado") in ("procesando", "preparado")
+                and mio.get("trabajo_id") and suyo.get("trabajo_id") and mio["trabajo_id"] != suyo["trabajo_id"]
+                and mio["trabajo_id"] != b.get("trabajo_id") and suyo["trabajo_id"] != b.get("trabajo_id")):
+            return dict(suyo)
         out = {}
         for k in list(suyo) + [k for k in mio if k not in suyo] + [k for k in b if k not in suyo and k not in mio]:
             v = mezclar(b.get(k, FALTA), mio.get(k, FALTA), suyo.get(k, FALTA), k)
             if v is not FALTA:
                 out[k] = v
-        # Un vídeo que un trabajo entregó no vuelve a «esperando» ni a «error» por lo que guardó el otro
-        if "hecho" in (mio.get("estado"), suyo.get("estado")) and "estado" in out:
+        # Un vídeo que un trabajo entregó no vuelve a «esperando» ni a «error» por lo que guardó el otro (pero uno que
+        # ya estaba hecho y se está rehaciendo a mano sí sigue «procesando»)
+        if "hecho" in (mio.get("estado"), suyo.get("estado")) and b.get("estado") != "hecho" and "estado" in out:
             out["estado"] = "hecho"
             out.pop("error", None)
             out.pop("reintentar_en", None)
+            out.pop("trabajo_id", None)
         return out
     if isinstance(mio, list) and isinstance(suyo, list):
         b = base if isinstance(base, list) else []

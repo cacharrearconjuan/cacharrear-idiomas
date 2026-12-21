@@ -30,9 +30,14 @@ def _ytdlp(args, timeout=1800):
         raise FalloFuente("no hay yt-dlp")
     if not proxy():                                 # nunca a YouTube desde GitHub sin pasar por casa
         raise FalloFuente("falta el proxy de casa (YT_PROXY): no llamo a YouTube sin él")
+    # (pocos reintentos y con calma: cada uno sale por la conexión de casa, y YouTube pide «no soy un robot»
+    #  si ve muchas peticiones seguidas)
     cmd = ["yt-dlp", "--proxy", proxy(), "--js-runtimes", "node", "--no-warnings", "--no-progress",
-           "--retries", "5", "--fragment-retries", "10", *args]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+           "--retries", "2", "--fragment-retries", "5", "--extractor-retries", "1", "--sleep-requests", "2", *args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:            # (sin el comando: lleva el proxy y la dirección del vídeo)
+        raise FalloFuente("tiempo agotado en yt-dlp") from None
     if p.returncode:
         lineas = ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines()
         errores = [x for x in lineas if "ERROR" in x[:20]]
@@ -40,11 +45,9 @@ def _ytdlp(args, timeout=1800):
 
 
 def bajar_audio(yt_id, carpeta):
-    """El audio original del vídeo (solo audio, hasta 128 kbit/s; el vídeo entero solo si YouTube no da el audio
-    aparte) → ruta del archivo. Con
-    calma entre peticiones (--sleep-requests): todo sale por la conexión de casa y YouTube pide «no soy un robot»
-    si ve muchas seguidas."""
-    _ytdlp(["-f", "ba[abr<=128]/ba/b", "--no-playlist", "--sleep-requests", "1.5",
+    """El audio original del vídeo (solo audio, hasta 128 kbit/s) → ruta del archivo. Nunca el vídeo entero: todo
+    sale por la conexión de casa; si YouTube no da el audio aparte, falla y se reintenta más tarde."""
+    _ytdlp(["-f", "ba[abr<=128]/ba", "--no-playlist",
             "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
     hechos = [x for x in glob.glob(os.path.join(carpeta, "original.*")) if not x.endswith((".part", ".ytdl"))]
     if not hechos:
@@ -54,9 +57,12 @@ def bajar_audio(yt_id, carpeta):
 
 def a_wav(entrada, salida, tasa=24000):
     """Audio mono PCM a `tasa` (para mezclar en numpy)."""
-    p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", entrada, "-vn",
-                        "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", salida], capture_output=True, text=True,
-                       timeout=1800)
+    try:
+        p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", entrada, "-vn",
+                            "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", salida], capture_output=True,
+                           text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        raise FalloFuente("tiempo agotado en ffmpeg (WAV)") from None
     if p.returncode or not os.path.exists(salida):
         raise FalloFuente("ffmpeg no pudo pasar el audio a WAV: " + (p.stderr or "")[-160:])
     return salida
@@ -82,14 +88,17 @@ def _duracion(archivo):
 
 
 def pista_whisper(glosario):
-    return ", ".join(glosario[:24]) + "."
+    """El glosario entero del canal (cabe de sobra en la pista de Whisper)."""
+    return ", ".join(glosario) + "."
 
 
 def _es_la_pista(texto, pista, sin_voz=0.0):
     """¿Es la propia pista repetida por Whisper en un silencio? Solo si casi todo (80 %) son palabras de la pista y
     son 5 o más, o si además Whisper dice que casi no hay voz: «PS5 Jailbreak con GoldHEN» es una frase de verdad."""
     t = set(re.findall(r"\w+", texto.lower()))
-    p = set(re.findall(r"\w+", pista.lower()))
+    # (de la pista, solo los nombres: «con», «y», «en» no cuentan, o «Payload Manager con GoldHEN y etaHEN», que es
+    #  una frase de verdad, parecería la pista repetida)
+    p = {w for w in re.findall(r"\w+", pista.lower()) if w not in ("con", "y", "en", "de", "la", "el")}
     if not t or len(t & p) < 0.8 * len(t):
         return False
     return len(t) >= 5 or (sin_voz > 0.5 and len(t) >= 2)
@@ -104,10 +113,13 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
         raise FalloFuente("falta GROQ_API_KEY (Whisper)")
     for x in glob.glob(os.path.join(carpeta, "voz_*.mp3")):
         os.remove(x)
-    p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", audio, "-vn",
-                        "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "segment", "-segment_time", str(trozo_s),
-                        "-reset_timestamps", "1", os.path.join(carpeta, "voz_%03d.mp3")],
-                       capture_output=True, text=True, timeout=1800)
+    try:
+        p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", audio, "-vn",
+                            "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "segment", "-segment_time",
+                            str(trozo_s), "-reset_timestamps", "1", os.path.join(carpeta, "voz_%03d.mp3")],
+                           capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        raise FalloFuente("tiempo agotado preparando el audio para la transcripción") from None
     trozos = sorted(glob.glob(os.path.join(carpeta, "voz_*.mp3")))
     if p.returncode or not trozos:
         raise FalloFuente("no se pudo sacar el audio para Whisper")

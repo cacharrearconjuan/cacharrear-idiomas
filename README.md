@@ -6,8 +6,9 @@ Coste: 0 €.
 Orden de cada vídeo:
 
 1. **Español primero.** La transcripción (Whisper) la revisa Gemini (ortografía, tildes, nombres técnicos) y se
-   sube como subtítulos en español si el vídeo no tiene ya unos manuales. Es la base de todo lo demás, también del
-   doblaje y la traducción automáticos de YouTube.
+   sube como subtítulos en español si el vídeo no tiene ya unos manuales (si los tiene, no se tocan y Telegram lo
+   dice). Es la base de todo lo demás, también del doblaje y la traducción automáticos de YouTube: si Gemini no
+   puede revisar nada del español, el vídeo no sigue (se reintenta luego); si revisa solo una parte, avisa.
 2. **Títulos y descripciones en todos los idiomas.** Los que no hay se traducen; los que ya hay (los del doblaje
    automático de YouTube o de antes) se revisan y **solo se corrigen si tienen errores de verdad** (otro idioma,
    sentido cambiado, nombres técnicos traducidos, enlaces o capítulos rotos). Cada error tiene que citar el trozo
@@ -103,7 +104,11 @@ Un vídeo privado o ya programado no se puede procesar (avisa de ponerlo en Ocul
 - Dos colas en Actions: las rondas (cron-job.org y la de cada 3 h) en una y los pedidos a mano en otra, para que
   una ronda nunca cancele un pedido que espera.
 - Sin el proxy de casa, el trabajo sale sin gastar un intento del vídeo. Si YouTube pide «no soy un robot», se
-  reintenta a las 6 h. Hasta 45 min solo; a mano, hasta 90.
+  para de bajar vídeos (todos, no solo ese) durante `pausa_robot_h` (8 h; los pedidos a mano no esperan). Antes de
+  bajar nada se leen las traducciones que ya tiene YouTube: si no se pueden leer, no se gasta ni proxy ni IA.
+  Hasta 45 min solo; a mano, hasta 90.
+- Si dos trabajos cogen el mismo vídeo a la vez, cada uno con su `trabajo_id`, al mezclar el estado gana el que ya
+  estaba en la rama y el otro se retira (y avisa si era un pedido a mano).
 
 ## Pruebas
 

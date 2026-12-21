@@ -131,6 +131,8 @@ def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=prin
         except FalloIA as e:
             motivos.append(f"{m}: {e}")
             registro(f"[ia] {m}: {e}")
+            if getattr(e, "parar", False):          # (p. ej., un borrador bueno pero largo: se acorta ese)
+                raise
             if str(e).startswith("clave rechazada"):
                 ESTADO["clave_mal"] = True
                 break

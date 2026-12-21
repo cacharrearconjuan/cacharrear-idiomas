@@ -2,3 +2,5 @@ __pycache__/
 _estado/
 trabajo/
 *.pyc
+client_secret*.json
+8a5c525/

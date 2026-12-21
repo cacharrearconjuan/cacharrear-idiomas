@@ -8,6 +8,7 @@ se publique, la ronda no lo repita. El título y los archivos van solo al grupo 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -74,8 +75,12 @@ def _toca(x, momento):
 
 
 def siguiente(e, conf, momento=None):
-    """El vídeo pendiente más antiguo que ya toca (los que fallaron esperan su turno)."""
+    """El vídeo pendiente más antiguo que ya toca (los que fallaron esperan su turno). Nada mientras dure la pausa
+    de descargas («no soy un robot» en la conexión de casa: insistir con otro vídeo lo alarga)."""
     momento = momento or ahora()
+    pausa = fecha(e.get("pausa_descarga_hasta"))
+    if pausa and pausa > momento:
+        return ""
     pend = [(x.get("publicado") or "", k) for k, x in e["videos"].items()
             if _toca(x, momento) and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4))]
     return min(pend)[1] if pend else ""
@@ -87,6 +92,8 @@ def huella_id(yt_id):
     id hasta dar con el bueno."""
     import hmac
     clave = os.environ.get("YT_CLIENT_SECRET", "").encode("utf-8")
+    if not clave and os.environ.get("GITHUB_ACTIONS"):   # (en GitHub, sin clave no hay huella: mejor fallar)
+        raise RuntimeError("falta YT_CLIENT_SECRET para la huella de los vídeos ocultos")
     return "h:" + hmac.new(clave or b"idiomas", str(yt_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
 
 
@@ -143,6 +150,7 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
 
     def cambio(x):
         x["error"] = error
+        x.pop("trabajo_id", None)
         if x.pop("rehaciendo", False):              # ya estaba hecho: se queda hecho (lo de YouTube sigue ahí)
             x["estado"] = "hecho"
             x.pop("reintentar_en", None)
@@ -150,11 +158,17 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
             x["estado"] = "error"
         else:
             x["estado"] = "esperando"
-            # «No soy un robot» desde la IP de casa: insistir pronto lo empeora; 6 h
-            horas = 6 if _robot(error) else 2 * int(x.get("intentos") or 1)
+            # «No soy un robot» desde la IP de casa: insistir pronto lo empeora; lo que dure la pausa de descargas
+            horas = int(conf.get("pausa_robot_h", 8)) if _robot(error) else 2 * int(x.get("intentos") or 1)
             x["reintentar_en"] = iso(ahora() + timedelta(hours=horas))
         x["actualizado"] = iso(ahora())
     x = _cambiar(ruta_estado, yt_id, cambio)
+    if _robot(error):                               # pausa de descargas para todos los vídeos, no solo este
+        e = cargar(ruta_estado)
+        hasta = iso(ahora() + timedelta(hours=int(conf.get("pausa_robot_h", 8))))
+        if hasta > str(e.get("pausa_descarga_hasta") or ""):
+            e["pausa_descarga_hasta"] = hasta
+            guardar(e, ruta_estado)
     error_corto = _explicar(error)
     if x["estado"] == "error":
         entregar.mandar(f"⚠️ 🌍 No he podido sacar los idiomas de «{x.get('titulo', yt_id)}» tras "
@@ -180,8 +194,8 @@ def _guardar_ya(e, ruta_estado):
     guardar(e, ruta_estado)
     if os.environ.get("GITHUB_ACTIONS") and os.environ.get("GH_TOKEN") and os.path.exists("herramientas/estado.sh"):
         try:
-            p = subprocess.run(["bash", "herramientas/estado.sh", "guardar"], capture_output=True, text=True,
-                               timeout=600)
+            p = subprocess.run(["bash", "herramientas/estado.sh", "guardar", "rapido"], capture_output=True,
+                               text=True, timeout=660)
             if p.returncode:
                 print("[estado] no se pudo subir ya el estado: "
                       + red.sin_urls(((p.stdout + p.stderr).strip().splitlines() or ["?"])[-1])[:160])
@@ -210,7 +224,8 @@ def _tapar(registro, ocultar):
     return reg
 
 
-PUBLICADO = ("espanol", "titulos", "corregidos", "subtitulos")
+PUBLICADO = ("espanol", "titulos", "corregidos", "subtitulos")             # lo que se subió de verdad
+EN_YOUTUBE = PUBLICADO + ("espanol_ya_estaba", "subtitulos_ya_estaban")    # lo que se apunta en el estado
 
 
 def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print, oculto=False):
@@ -219,8 +234,10 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     todos = list(conf["idiomas"])
     raros = [c for c in (idiomas or []) if c not in conf["idiomas"]]
     if raros:                                       # mejor avisar que ignorarlos en silencio
-        entregar.mandar(f"🌍 No conozco estos idiomas: {', '.join(raros)}. Los que hay: {', '.join(todos)}.")
-        registro(f"[procesar] idiomas desconocidos: {', '.join(raros)}")
+        entregar.mandar(f"🌍 No conozco estos idiomas: {', '.join(raros)[:200]}. Los que hay: {', '.join(todos)}.")
+        # (al registro público, solo lo que parece un código de idioma: el campo es texto libre)
+        codigos = [c for c in raros if re.fullmatch(r"[A-Za-z-]{1,10}", c)]
+        registro(f"[procesar] {len(raros)} idioma(s) desconocido(s)" + (f": {', '.join(codigos)}" if codigos else ""))
         return False
     e = cargar(ruta_estado)
     idiomas = list(idiomas or []) or todos
@@ -228,8 +245,13 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
     previo = e["videos"].get(yt_id) or {}
     # Pedido a mano solo de idiomas de títulos y con el español ya en YouTube: ni proxy, ni audio, ni Whisper
-    solo_titulos = not con_texto and ("es" in ((previo.get("en_youtube") or {}).get("espanol") or [])
-                                      or not esp.get("subir_subtitulos", True))
+    en_yt = previo.get("en_youtube") or {}
+    solo_titulos = not con_texto and ("es" in (en_yt.get("espanol") or []) or "es" in (en_yt.get("espanol_ya_estaba")
+                                      or []) or not esp.get("subir_subtitulos", True))
+    pausa = fecha(e.get("pausa_descarga_hasta"))
+    if not a_mano and not solo_titulos and pausa and pausa > ahora():
+        registro("[procesar] pausa de descargas («no soy un robot» en la conexión de casa): lo dejo para luego")
+        return None
     if not solo_titulos and not fuente.proxy():
         # Sin el proxy de casa no se puede bajar nada: ni se cuenta como intento del vídeo
         registro("[procesar] sin el proxy de casa (Tailscale u omv-yt-proxy): lo dejo para la próxima ronda")
@@ -268,7 +290,12 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
         if x.get("estado") == "hecho":              # (pedido a mano de un vídeo ya hecho: cuenta de intentos nueva,
             x.update(intentos=0, rehaciendo=True)   #  y si falla se queda «hecho», no «error»)
-        x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()))
+        # Quién lo reserva: si dos trabajos lo cogen a la vez, al mezclar gana uno y el otro se retira
+        run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+        mi_id = (f"{run_id}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1').strip()}" if run_id
+                 else os.urandom(8).hex())
+        x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()),
+                 trabajo_id=mi_id)
         x.pop("reintentar_en", None)
         _guardar_ya(e, ruta_estado)
         # Al subirlo, estado.sh pudo mezclar lo que guardó otro trabajo: desde aquí se trabaja con lo del disco
@@ -276,6 +303,12 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         x = e["videos"].get(yt_id) or {}
         if x.get("estado") == "hecho":
             registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
+            return None
+        if x.get("estado") == "procesando" and x.get("trabajo_id") != mi_id:
+            registro("[procesar] otro trabajo ha reservado este vídeo a la vez: me retiro")
+            if a_mano:
+                entregar.mandar("🌍 Este vídeo ya se está procesando en otra ronda; si querías otras opciones, "
+                                "pídelo cuando acabe.")
             return None
         nombre = yt_id
     carpeta = os.path.join(trabajo, "tmp", nombre)
@@ -299,6 +332,30 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     os.makedirs(salida)
     avisos = []
     t0 = time.time()
+    # Antes de bajar nada (proxy de casa, Whisper, Gemini): qué traducciones tiene ya YouTube. Si no se pueden leer,
+    # no se sigue a ciegas
+    info = None
+    for intento in range(2):
+        try:
+            info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf, permitir_oculto=discreto)
+            break
+        except youtube.FalloYouTube as ex:
+            registro(f"[procesar] no se pudieron leer las traducciones de YouTube ({red.sin_urls(ex)[:80]})")
+            if intento == 1:
+                fallar(f"no se pudieron leer las traducciones de YouTube: {red.sin_urls(ex)[:120]}")
+                return False
+            time.sleep(3)
+    if info is None:                                # (ya no es público u oculto, o no es del canal)
+        limpiar()
+        if discreto:
+            entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no está en Oculto (¿privado o programado?): no he hecho nada. "
+                            "Ponlo en Oculto y pídelo otra vez.")
+        else:
+            _cambiar(ruta_estado, yt_id, lambda x: False)
+            if a_mano:
+                entregar.mandar(f"🌍 «{v['titulo']}» ya no es público (o no se puede leer): no he hecho nada.")
+        registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no hago nada")
+        return False
     frases, wav = [], None
     if solo_titulos:
         registro("[procesar] solo títulos y descripciones (el español ya está en YouTube): sin bajar el audio")
@@ -316,37 +373,31 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         if sum(len(f["texto"].split()) for f in frases) < 30:
             # Sin voz (solo música): no tiene sentido reintentarlo 4 veces
             if not discreto:
-                _cambiar(ruta_estado, yt_id, lambda x: x.update(estado="descartado",
-                                                                error="casi no se habla en el vídeo",
-                                                                actualizado=iso(ahora())))
+                def descartar(x):
+                    x.pop("trabajo_id", None)
+                    x.update(estado="descartado", error="casi no se habla en el vídeo", actualizado=iso(ahora()))
+                _cambiar(ruta_estado, yt_id, descartar)
             limpiar()
             entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
             return False
         # 1.º El español: la transcripción revisada es la base de todo (subtítulos en español, traducciones y, en
         # YouTube, su doblaje y traducción automáticos)
         if esp.get("corregir", True):
-            frases = traducir.corregir_espanol(conf, frases, registro)
+            resumen = {}
+            frases = traducir.corregir_espanol(conf, frases, registro, resumen=resumen)
+            if frases and not resumen.get("ok") and resumen.get("fallo"):
+                # Sin el español revisado no se sigue: es la base de todo lo demás
+                fallar("No se pudieron revisar los subtítulos en español (Gemini no disponible)")
+                return False
+            if resumen.get("fallo"):
+                avisos.append(f"Español: {resumen['fallo']} tanda(s) de la transcripción sin revisar (van tal cual "
+                              "las dejó Whisper)")
         if esp.get("subir_subtitulos", True):
             with open(os.path.join(salida, "subtitulos_es.srt"), "w", encoding="utf-8") as f:
                 f.write(traducir.srt(frases, [y["texto"] for y in frases]))
     # 2.º Títulos y descripciones en todos los idiomas: los que no hay, nuevos; los que ya están en YouTube (los de su
     # doblaje automático o de antes), revisados y corregidos solo si tienen errores de verdad
-    info, leido = None, False
-    for intento in range(2):
-        try:
-            info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf, permitir_oculto=discreto)
-            leido = True
-            break
-        except youtube.FalloYouTube as ex:
-            registro(f"[procesar] no se pudieron leer las traducciones de YouTube ({red.sin_urls(ex)[:80]})")
-            if intento == 0:
-                time.sleep(3)
     candidatos = idiomas
-    if not leido:                                   # (sin saber qué hay, ni se revisa ni se traduce a ciegas)
-        candidatos = [c for c in idiomas if conf["idiomas"][c].get("modo") != "titulos"]
-        saltados = [conf["idiomas"][c]["nombre"] for c in idiomas if c not in candidatos]
-        if saltados:
-            avisos.append("No pude leer las traducciones que ya tiene YouTube: sin revisar " + ", ".join(saltados))
     ya = {youtube_edicion.normal(k): d for k, d in ((info or {}).get("_textos") or {}).items()}
     # (lo que subimos o corregimos nosotros ya pasó las reglas y la revisión: no se vuelve a revisar en cada pasada)
     corregidos_antes = set((x.get("en_youtube") or {}).get("corregidos") or []) | set(
@@ -374,11 +425,20 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
             corregir[c] = youtube_edicion.huella(d)
             avisos.append(f"{conf['idiomas'][c]['nombre']}: título o descripción de YouTube corregidos ("
                           + "; ".join(r.get("errores") or [])[:160] + ")")
+    motivos = {}
     if nuevos:
-        meta.update(traducir.metadatos(conf, v["titulo"], v["descripcion"], nuevos, registro))
+        meta.update(traducir.metadatos(conf, v["titulo"], v["descripcion"], nuevos, registro, motivos))
     for c in nuevos:
         if c not in meta:
-            avisos.append(f"{conf['idiomas'][c]['nombre']}: sin título ni descripción (Gemini no respondió bien)")
+            largo = traducir.es_de_largo(motivos.get(c))
+            if largo == "descripcion":
+                avisos.append(f"{conf['idiomas'][c]['nombre']}: superó el límite de 5.000 bytes de YouTube tras "
+                              "acortar; acorta un poco la descripción en español")
+            elif largo == "titulo":
+                avisos.append(f"{conf['idiomas'][c]['nombre']}: el título pasa de 100 caracteres tras acortar; "
+                              "acorta un poco el título en español")
+            else:
+                avisos.append(f"{conf['idiomas'][c]['nombre']}: sin título ni descripción (Gemini no respondió bien)")
     # 3.º Subtítulos (y doblaje) de los idiomas que no hace YouTube
     textos, doblados = {}, []
     for c in con_texto:
@@ -465,7 +525,7 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
         registro = _tapar(registro, [yt_id, info.get("titulo") if len(info.get("titulo") or "") >= 8 else ""])
     try:
         avisos = list(info.get("avisos") or [])
-        hecho = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": []}
+        hecho = youtube_edicion.vacio()
         if conf.get("publicar_en_youtube", True):
             hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro,
                                                  idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
@@ -485,7 +545,7 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
                 return False
         ok = entregar.enviar(info, conf, salida, hecho, "" if discreto else _enlace_artefacto(), avisos,
                              oculto=discreto)
-        publicado = any(hecho.get(k) for k in PUBLICADO)
+        publicado = any(hecho.get(k) for k in EN_YOUTUBE)   # (lo que ya estaba también cuenta: no hay que rehacerlo)
         if discreto:
             if ok or publicado:                     # (cuando se publique, la ronda lo reconoce por su huella)
                 e = cargar(ruta_estado)
@@ -499,9 +559,11 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
 
         def final(x):
             pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
-            for k in PUBLICADO:
-                pub[k] = sorted(set(pub.get(k) or []) | set(hecho.get(k) or []))
+            for k in EN_YOUTUBE:
+                if k in PUBLICADO or pub.get(k) or hecho.get(k):
+                    pub[k] = sorted(set(pub.get(k) or []) | set(hecho.get(k) or []))
             era = x.pop("rehaciendo", False)
+            x.pop("trabajo_id", None)
             x["actualizado"] = iso(ahora())
             if ok:
                 x["estado"] = "hecho"
@@ -579,6 +641,10 @@ def diagnostico(conf, video_id="", parte="todo"):
         return "YouTube responde por el proxy de casa (204) y yt-dlp está instalado"
     ok &= _probar("Proxy de casa y yt-dlp", proxy)
     ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000) and "responde")
+    primero = (conf["ia"].get("modelos_titulos") or [""])[0]
+    if primero:                                     # (el primero de los títulos y las revisiones, solo)
+        ok &= _probar(f"Gemini (títulos: {primero})", lambda: ia.pedir(
+            conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000, modelos=[primero]) and "responde")
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
         RuntimeError("falta GROQ_API_KEY")))
 
