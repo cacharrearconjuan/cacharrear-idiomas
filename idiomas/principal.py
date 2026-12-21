@@ -230,7 +230,8 @@ PUBLICADO = ("espanol", "titulos", "corregidos", "subtitulos")             # lo 
 EN_YOUTUBE = PUBLICADO + ("espanol_ya_estaba", "subtitulos_ya_estaban")    # lo que se apunta en el estado
 
 
-def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print, oculto=False):
+def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print, oculto=False,
+             forzar_solo_titulos=False):
     """Todo el paquete de un vídeo (para el paso «publicar»). True si quedó preparado; None si no había nada que
     hacer. `oculto` (o un vídeo en Oculto pedido a mano): modo discreto, ver arriba."""
     todos = list(conf["idiomas"])
@@ -250,6 +251,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     en_yt = previo.get("en_youtube") or {}
     solo_titulos = not con_texto and ("es" in (en_yt.get("espanol") or []) or "es" in (en_yt.get("espanol_ya_estaba")
                                       or []) or not esp.get("subir_subtitulos", True))
+    if forzar_solo_titulos:                         # (pedido así: ni proxy, ni audio, ni Whisper, ni doblaje)
+        con_texto, solo_titulos = [], True
     pausa = fecha(e.get("pausa_descarga_hasta"))
     if not a_mano and not solo_titulos and pausa and pausa > ahora():
         registro("[procesar] pausa de descargas («no soy un robot» en la conexión de casa): lo dejo para luego")
@@ -661,6 +664,24 @@ def diagnostico(conf, video_id="", parte="todo"):
         raise RuntimeError("ningún modelo de títulos responde (" + saturado + ")")
     if conf["ia"].get("modelos_titulos"):
         ok &= _probar("Gemini (títulos)", titulos)
+
+    def respaldo():
+        lista = list(conf["ia"].get("modelos_respaldo") or [])
+        if not lista or not ia.clave_respaldo():
+            raise RuntimeError("sin modelos_respaldo o sin GROQ_API_KEY")
+        respondieron = []
+        for m in lista:
+            try:
+                ia._cascada(conf, [m], [{"role": "system", "content": "JSON only."},
+                                        {"role": "user", "content": 'Reply {"ok": 1}'}], 1000, None,
+                            lambda *_: None, [], "clave_mal_respaldo")
+                respondieron.append(m)
+            except ia.FalloIA:
+                pass
+        if not respondieron:
+            raise RuntimeError("ningún modelo de respaldo responde")
+        return "responde " + ", ".join(respondieron)
+    ok &= _probar("Groq (respaldo de texto)", respaldo)
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
         RuntimeError("falta GROQ_API_KEY")))
 

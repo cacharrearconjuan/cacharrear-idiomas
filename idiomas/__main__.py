@@ -28,6 +28,7 @@ def main():
     a.add_argument("--estado", default="_estado/estado.json")
     a.add_argument("--trabajo", default="trabajo")
     a.add_argument("--a-mano", action="store_true", help="pedido a mano: avisa si no vale y admite vídeos largos")
+    a.add_argument("--solo-titulos", action="store_true", help="procesar: solo títulos y descripciones (sin audio)")
     a.add_argument("--solo-edicion", action="store_true", help="diagnóstico: solo la clave de edición")
     a.add_argument("--sin-edicion", action="store_true", help="diagnóstico: todo menos la clave de edición")
     x = a.parse_args()
@@ -65,6 +66,8 @@ def main():
             principal.salida_github("video", "_oculto" if oculto else vid)
             principal.salida_github("a_mano", "1" if vid else "")
             principal.salida_github("oculto", "1" if oculto else "0")
+            solo = str(ent.get("solo_titulos") or "").lower() in ("1", "true")
+            principal.salida_github("solo_titulos", "1" if (vid and solo) else "")
         else:
             principal.salida_github("video", principal.mirar(conf, x.estado))
         return
@@ -86,7 +89,9 @@ def main():
         else:
             ok = principal.procesar(conf, x.estado, vid, x.trabajo,
                                     [i.strip() for i in idiomas.split(",") if i.strip()] or None,
-                                    a_mano=x.a_mano or oculto, oculto=oculto)
+                                    a_mano=x.a_mano or oculto, oculto=oculto,
+                                    forzar_solo_titulos=x.solo_titulos or str(ent.get("solo_titulos") or "").lower()
+                                    in ("1", "true"))
     except Exception as ex:  # noqa: BLE001
         if not oculto:
             raise

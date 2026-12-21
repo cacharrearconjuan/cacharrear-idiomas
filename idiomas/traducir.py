@@ -136,7 +136,12 @@ def frases_sin_traducir(traduccion, original, idioma="", minimo=20):
             normales = [w for w in re.findall(r"[^\W\d_]+", f) if not _tecnica(w)]
             if len(normales) < 3 or sum(len(w) for w in normales) < minimo:
                 continue
-            marcas = (MARCADORES_ES_PT | SOLO_ES_NO_PT) if idioma == "pt-BR" else (FUNCION_ES | SOLO_ESPANOL)
+            if idioma == "pt-BR":
+                marcas = MARCADORES_ES_PT | SOLO_ES_NO_PT
+            elif idioma == "fr":                    # (palabras que el francés escribe igual: no cuentan)
+                marcas = (FUNCION_ES - {"la", "de", "que", "en", "un", "tu", "te", "se", "si"}) | SOLO_ESPANOL
+            else:
+                marcas = FUNCION_ES | SOLO_ESPANOL
             if not {w.lower() for w in normales} & marcas:   # (nombres propios, inglés, o igual en portugués)
                 continue
             if " " + _norm_es(f) + " " in traduccion_n:
@@ -455,14 +460,17 @@ def _es_correccion(original, corregida, glosario):
 def _puede_partir(conf, err):
     """¿Vale la pena partir una tanda que no salió? No si no queda ningún modelo o Google está saturado."""
     msg = str(err)
-    if "ningún modelo disponible" in msg or ia.ESTADO["clave_mal"]:
+    if "ningún modelo disponible" in msg:
         return False
     # (el mensaje junta lo de cada modelo: solo no se parte si TODOS fallaron por saturación o cupo, no por tamaño)
     partes = [p for p in msg.split("; ") if p.strip()]
     if partes and all(any(k in p for k in ("HTTP 503", "cupo del día", "sin respuesta")) for p in partes):
         return False
     agotados = ia.ESTADO.get("agotados", set())
-    return any(m not in agotados for m in conf["ia"]["modelos_texto"])
+    vivos = list(conf["ia"]["modelos_texto"])
+    if ia.clave_respaldo() and not ia.ESTADO.get("clave_mal_respaldo"):
+        vivos += list(conf["ia"].get("modelos_respaldo") or [])
+    return any(m not in agotados for m in vivos)
 
 
 def corregir_espanol(conf, lista, registro=print, resumen=None):

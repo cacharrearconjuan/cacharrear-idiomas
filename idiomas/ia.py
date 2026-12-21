@@ -6,6 +6,8 @@ Flash delante, para títulos y revisiones, que son pocas llamadas y donde un Fla
   se aparta 75 s y se pasa al siguiente;
 - 429 del día («PerDay»): ese modelo, fuera hasta que acabe el trabajo;
 - 503 (saturado) o 404: al siguiente.
+Si fallan todos los de Gemini, respaldo con Groq (GROQ_API_KEY, la misma de Whisper; ia.modelos_respaldo), con
+las mismas reglas.
 """
 import json
 import os
@@ -21,11 +23,19 @@ class FalloIA(Exception):
         self.espera = espera
 
 
-ESTADO = {"ultima": {}, "agotados": set(), "enfria": {}, "clave_mal": False}
+ESTADO = {"ultima": {}, "agotados": set(), "enfria": {}, "clave_mal": False, "clave_mal_respaldo": False}
 
 
 def reiniciar():
-    ESTADO.update(ultima={}, agotados=set(), enfria={}, clave_mal=False)
+    ESTADO.update(ultima={}, agotados=set(), enfria={}, clave_mal=False, clave_mal_respaldo=False)
+
+
+def clave_respaldo():
+    return os.environ.get("GROQ_API_KEY", "").strip()
+
+
+def _es_respaldo(conf, modelo):
+    return modelo in (conf["ia"].get("modelos_respaldo") or [])
 
 
 def clave():
@@ -38,7 +48,7 @@ def cupo_diario(texto):
 
 def extraer_json(texto):
     """El primer objeto JSON del texto (aunque venga con ```json … ``` o texto alrededor)."""
-    t = str(texto or "")
+    t = re.sub(r"<think>.*?</think>", "", str(texto or ""), flags=re.S)   # (modelos que razonan en voz alta)
     t = re.sub(r"^```(?:json)?|```$", "", t.strip(), flags=re.M)
     dec = json.JSONDecoder()
     for i, ch in enumerate(t):
@@ -54,6 +64,8 @@ def extraer_json(texto):
 
 def separacion(conf, modelo):
     """Segundos entre llamadas al mismo modelo: los Flash-Lite aguantan 15 por minuto (5 s); los Flash, 5 (13 s)."""
+    if _es_respaldo(conf, modelo):
+        return float(conf["ia"].get("separacion_respaldo_s", 4))
     if "lite" in modelo:
         return float(conf["ia"].get("separacion_s", 5))
     return float(conf["ia"].get("separacion_flash_s", 13))
@@ -68,9 +80,12 @@ def _espera_429(valor, separacion=0):
 
 
 def _llamar(conf, modelo, mensajes, max_tokens):
+    if _es_respaldo(conf, modelo):                 # (Groq: su dirección, su clave y como mucho 8000 de salida)
+        url, llave, max_tokens = conf["ia"]["respaldo_url"], clave_respaldo(), min(max_tokens, 8000)
+    else:
+        url, llave = conf["ia"]["url"], clave()
     datos = {"model": modelo, "temperature": 0.3, "max_tokens": max_tokens, "messages": mensajes}
-    r = red.pedir(conf["ia"]["url"], datos=datos, cabeceras={"Authorization": "Bearer " + clave()},
-                  timeout=180, metodo="POST")
+    r = red.pedir(url, datos=datos, cabeceras={"Authorization": "Bearer " + llave}, timeout=180, metodo="POST")
     if r.status == 0:
         raise FalloIA("sin respuesta (" + (r.error or "red") + ")")
     if r.status in (401, 403):
@@ -100,13 +115,30 @@ def _llamar(conf, modelo, mensajes, max_tokens):
 def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=print, modelos=None):
     """El JSON que devuelva el primer modelo que responda bien (de `modelos`, o de ia.modelos_texto).
     `validar(out)` puede lanzar FalloIA para probar el siguiente modelo."""
-    if not clave():
-        raise FalloIA("falta GEMINI_API_KEY")
-    if ESTADO["clave_mal"]:
-        raise FalloIA("Google rechazó la clave")
     modelos = list(modelos or conf["ia"]["modelos_texto"])
     mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": contenido}]
     motivos = []
+    if clave() and not ESTADO["clave_mal"]:
+        try:
+            return _cascada(conf, modelos, mensajes, max_tokens, validar, registro, motivos, "clave_mal")
+        except FalloIA as e:
+            if getattr(e, "parar", False):          # (un borrador largo va a acortarse, no a Groq)
+                raise
+    else:
+        motivos.append("Gemini: " + ("Google rechazó la clave" if ESTADO["clave_mal"] else "falta GEMINI_API_KEY"))
+    respaldo = list(conf["ia"].get("modelos_respaldo") or [])
+    if respaldo and conf["ia"].get("respaldo_url") and clave_respaldo() and not ESTADO["clave_mal_respaldo"]:
+        registro(f"[ia] respaldo Groq: {', '.join(respaldo)}")
+        try:
+            return _cascada(conf, respaldo, mensajes, max_tokens, validar, registro, motivos, "clave_mal_respaldo")
+        except FalloIA as e:
+            if getattr(e, "parar", False):
+                raise
+    raise FalloIA("; ".join(motivos) or "ningún modelo disponible")
+
+
+def _cascada(conf, modelos, mensajes, max_tokens, validar, registro, motivos, marca_clave):
+    """Prueba `modelos` en orden (las reglas de arriba). FalloIA si ninguno sale; los motivos van a `motivos`."""
     # Si todos están con el minuto lleno (y ninguno gastado del todo), se espera al primero que se libere en vez
     # de dar el idioma por perdido sin probar (lo vio la revisión)
     vivos = [m for m in modelos if m not in ESTADO["agotados"]]
@@ -134,7 +166,7 @@ def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=prin
             if getattr(e, "parar", False):          # (p. ej., un borrador bueno pero largo: se acorta ese)
                 raise
             if str(e).startswith("clave rechazada"):
-                ESTADO["clave_mal"] = True
+                ESTADO[marca_clave] = True
                 break
             if str(e).startswith("cupo del día") or "HTTP 404" in str(e):
                 ESTADO["agotados"].add(m)

@@ -557,7 +557,7 @@ class TestRevision(ConRed):
                 mock.patch.object(entregar, "mandar", mensajes.append):
             cli.main()
         # Oculto pedido a mano: modo discreto (ni el id llega a los pasos siguientes)
-        self.assertEqual(open(salida).read(), "video=_oculto\na_mano=1\noculto=1\n")
+        self.assertEqual(open(salida).read(), "video=_oculto\na_mano=1\noculto=1\nsolo_titulos=\n")
         self.assertEqual(mensajes, [])
         # Privado (o programado): no vale, con el aviso de ponerlo en Oculto
         os.remove(salida)
@@ -567,7 +567,7 @@ class TestRevision(ConRed):
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), \
                 mock.patch.object(entregar, "mandar", mensajes.append):
             cli.main()
-        self.assertEqual(open(salida).read(), "video=\na_mano=\noculto=0\n")
+        self.assertEqual(open(salida).read(), "video=\na_mano=\noculto=0\nsolo_titulos=\n")
         self.assertIn("ponlo en Oculto", mensajes[0])
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1923,6 +1923,55 @@ class TestAjustesFinales(ConRed):
         self.assertEqual([z[0] for z in zips], ["paquete_oculto_1.zip", "paquete_oculto_2.zip", "paquete_oculto_3.zip"]
                          if len(zips) == 3 else ["paquete_oculto_1.zip", "paquete_oculto_2.zip"])
         self.assertEqual(sum(len(z[1]) for z in zips), 3)
+
+
+
+class TestRespaldoYSoloTitulos(ConRed):
+    def test_groq_si_gemini_esta_saturado_pero_no_con_larga(self):
+        llamadas = []
+
+        def g(url, cab, datos, metodo):
+            llamadas.append(("groq" if "groq" in url else "gemini", json.loads(datos)["model"]))
+            return resp(503) if "generativelanguage" in url else gemini({"ok": 1})
+        self.rutas["generativelanguage"] = g
+        self.rutas["api.groq.com"] = g
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g", "GROQ_API_KEY": "q"}):
+            self.assertEqual(ia.pedir(CONF, "x", "y", registro=lambda *_: None), {"ok": 1})
+            self.assertEqual(llamadas[-1], ("groq", CONF["ia"]["modelos_respaldo"][0]))
+            # Un borrador largo (parar) va a acortarse, nunca a Groq
+            ia.reiniciar()
+            llamadas.clear()
+            self.rutas["generativelanguage"] = lambda u, c, d, m: llamadas.append("gemini") or gemini({"x": 1})
+
+            def largo(o):
+                raise traducir.Larga("título de más de 100 caracteres", parar=True)
+            with self.assertRaises(traducir.Larga):
+                ia.pedir(CONF, "x", "y", validar=largo, registro=lambda *_: None)
+            self.assertEqual(llamadas, ["gemini"])
+
+    def test_sin_think(self):
+        self.assertEqual(ia.extraer_json('<think>{"no": 1} pienso…</think>\n{"si": 2}'), {"si": 2})
+
+    def test_solo_titulos_forzado_ni_proxy_ni_audio(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"vistos": [], "videos": {}}, ruta)
+        v = video(id="oculto00001", privacidad="unlisted", titulo="Título secreto del vídeo")
+        pedidos = []
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: pedidos.append(idi) or {}), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("no debía bajar")), \
+                mock.patch.object(fuente, "transcribir", lambda *a, **k: self.fail("no debía transcribir")), \
+                mock.patch.dict(os.environ, {"YT_PROXY": ""}):
+            self.assertTrue(principal.procesar(CONF, ruta, v["id"], d, ["fr", "hi", "ru"], a_mano=True, oculto=True,
+                                               registro=lambda *_: None, forzar_solo_titulos=True))
+        self.assertEqual(pedidos, [["fr", "hi", "ru"]])
+
+    def test_frances_sin_falso_positivo(self):
+        es = "Tutoriel de la scène PS5 en un clic. Dale like y suscríbete al canal para más vídeos."
+        self.assertEqual(traducir.frases_sin_traducir("Tutoriel de la scène PS5 en un clic.", es, "fr"), [])
+        self.assertTrue(traducir.frases_sin_traducir("Dale like y suscríbete al canal para más vídeos.", es, "fr"))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,11 @@ on:
         description: "Procesar: solo estos idiomas (p. ej. fr,zh-CN,hi); vacío = todos los de config.json"
         required: false
         default: ""
+      solo_titulos:
+        description: "Procesar: solo títulos y descripciones (sin bajar audio, sin proxy ni doblaje)"
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "23 */3 * * *"   # cada 3 h mira si hay un vídeo largo nuevo
 
@@ -68,7 +73,7 @@ jobs:
       # pierden 5 min instalando)
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
-        if: steps.toca.outputs.video != ''
+        if: steps.toca.outputs.video != '' && steps.toca.outputs.solo_titulos != '1'
         continue-on-error: true
         timeout-minutes: 4
         uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade  # v3.3.0
@@ -100,6 +105,7 @@ jobs:
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
           A_MANO: ${{ steps.toca.outputs.a_mano }}
+          SOLO_TITULOS: ${{ steps.toca.outputs.solo_titulos }}
           GH_TOKEN: ${{ github.token }}   # (para guardar ya el «procesando» en la rama estado)
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -111,6 +117,7 @@ jobs:
         run: |
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
+          if [ "$SOLO_TITULOS" = "1" ]; then extra="$extra --solo-titulos"; fi
           python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
       # El único paso con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
       # subtítulos, y manda a Telegram solo lo que no tiene API (el audio doblado). Ni Gemini, ni Groq, ni yt-dlp,
