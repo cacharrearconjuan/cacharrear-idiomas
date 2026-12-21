@@ -27,10 +27,11 @@ jobs:
     if: github.event_name == 'schedule' || inputs.modo == 'mirar' || inputs.modo == 'procesar'
     runs-on: ubuntu-latest
     timeout-minutes: 170
-    # Las rondas automáticas y los pedidos a mano, cada uno en su cola: si no, GitHub deja uno solo esperando y
-    # un pedido a mano podía cancelarse sin aviso al entrar la ronda de las 3 h. Al guardar, el estado se mezcla
+    # Dos colas: las rondas (schedule y el «mirar» de cron-job.org, que también llega como workflow_dispatch) en
+    # una, sin pisarse, y los pedidos a mano («procesar») en otra: una ronda nunca cancela un pedido que espera.
+    # Al guardar, el estado se mezcla
     concurrency:
-      group: idiomas-${{ github.event_name }}
+      group: idiomas-${{ inputs.modo == 'procesar' && 'procesar' || 'mirar' }}
       cancel-in-progress: false
     permissions:
       contents: write                     # solo para guardar la rama «estado»
@@ -52,7 +53,8 @@ jobs:
         timeout-minutes: 10
         run: python -m pip install -q -r requirements.txt
       # Lo escrito a mano (vídeo, idiomas) lo lee Python del evento, no del env: Actions enseña el
-      # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal
+      # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal, o
+      # «_oculto» si es un vídeo en Oculto pedido a mano (modo discreto: cada paso relee el id y lo enmascara)
       - name: Qué vídeo toca
         id: toca
         env:
@@ -95,6 +97,7 @@ jobs:
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
           A_MANO: ${{ steps.toca.outputs.a_mano }}
+          OCULTO: ${{ steps.toca.outputs.oculto }}
           GH_TOKEN: ${{ github.token }}   # (para guardar ya el «procesando» en la rama estado)
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -108,21 +111,30 @@ jobs:
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
           python -m idiomas procesar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
       # El único paso con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
-      # subtítulos, y manda a Telegram solo lo que no tiene API (audio y miniatura por idioma). Ni Gemini, ni
-      # Groq, ni yt-dlp, ni Tailscale ven esta clave
+      # subtítulos, y manda a Telegram solo lo que no tiene API (el audio doblado). Ni Gemini, ni Groq, ni yt-dlp,
+      # ni Tailscale ven esta clave; y si procesar no dejó paquete, ni arranca. Antes de usarla: el código de este
+      # paso es el del repo, sin tocar (si algo de los pasos anteriores lo hubiera cambiado, no se publica), y
+      # Python en modo aislado (-I: sin PYTHONPATH ni nada del entorno que hayan podido dejar los pasos anteriores)
       - name: Publicar en YouTube y avisar
-        if: steps.toca.outputs.video != ''
+        if: steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/publicar.json') != ''
         timeout-minutes: 20
         env:
           VIDEO: ${{ steps.toca.outputs.video }}
+          OCULTO: ${{ steps.toca.outputs.oculto }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m idiomas publicar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo
+        run: |
+          if [ -n "$(git status --porcelain -- idiomas herramientas config.json requirements.txt .github)" ]; then
+            echo "::error::El código cambió durante el trabajo: no publico nada"; exit 1
+          fi
+          python -I -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
+            publicar --video "$VIDEO" --estado _estado/estado.json --trabajo trabajo
+      # (De un vídeo oculto, nunca: el artefacto es público)
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
-        if: always() && steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
+        if: always() && steps.toca.outputs.video != '' && steps.toca.outputs.oculto != '1' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: idiomas-${{ steps.toca.outputs.video }}
@@ -176,12 +188,19 @@ jobs:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
-          YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m idiomas diagnostico
+        run: python -m idiomas diagnostico --sin-edicion
+      # La clave de edición, en su propio paso: no está en el entorno del paso donde corren yt-dlp y edge-tts
+      - name: Diagnóstico de la clave de edición
+        if: always()
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
+        run: python -m idiomas diagnostico --solo-edicion
       - name: Salir de la tailnet
         if: always() && steps.tsproxy.outcome == 'success'
         run: sudo tailscale logout || true

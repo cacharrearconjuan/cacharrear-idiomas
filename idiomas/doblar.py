@@ -8,7 +8,8 @@ colocada en el segundo en que Juan dice esa frase, y el sonido original solo en 
   más de 150 frases no hay límites de argumentos ni de memoria que reventar.
 - Del audio original solo se oye lo que hay en las pausas de más de 1,5 s en que ni habla Juan ni suena el
   doblaje (clics, música de la intro, un pitido), con rampas de 80 ms: la voz en español nunca suena debajo.
-- Al final, -14 LUFS (lo que normaliza YouTube) y AAC a 96 kbit/s y 48 kHz.
+- Al final, -14 LUFS (lo que normaliza YouTube) y AAC mono a 48 kHz: 64 kbit/s (de sobra para voz) y 48 kbit/s si
+  el vídeo pasa de 1 h, para que quepa en los 48 MB de Telegram (90 min ≈ 32 MB).
 """
 import asyncio
 import os
@@ -105,11 +106,12 @@ def sintetizar(textos, voz, carpeta, simultaneas=4, registro=print, corte=15):
     faltan = [k for k, r in enumerate(rutas) if not r and str(textos[k] or "").strip()]
     if faltan and not cuenta["parar"] and len(faltan) <= max(2, len(textos) // 20) + 5:
         time.sleep(5)
+        cuenta["seguidos"] = 0
         for k in faltan:
+            # Ya estaba contada como fallo: si vuelve a fallar, una() la cuenta otra vez (sin contarla dos veces)
+            with cerrojo:
+                cuenta["mal"] -= 1
             rutas[k] = una(k)
-            if rutas[k]:
-                with cerrojo:
-                    cuenta["mal"] -= 1
         registro(f"[voz] segunda pasada: {sum(1 for k in faltan if rutas[k])} de {len(faltan)} recuperadas")
     fallan = sum(1 for t, r in zip(textos, rutas) if str(t or "").strip() and not r)
     if cuenta["parar"] and cuenta["mal"] <= tope:
@@ -236,7 +238,12 @@ def mezclar(frases, clips, original, tasa, conf_audio, registro=print):
     return voz, avisos
 
 
-def exportar(muestras, tasa, salida, bitrate="96k"):
+def bitrate_para(segundos, conf_audio):
+    """64k (config.json → audio.bitrate) y 48k si dura más de 1 h."""
+    return "48k" if segundos > 3600 else conf_audio.get("bitrate", "64k")
+
+
+def exportar(muestras, tasa, salida, bitrate="64k"):
     """La pista final en .m4a (AAC, 48 kHz) a -14 LUFS."""
     tmp = salida + ".wav"
     try:
@@ -259,6 +266,7 @@ def doblar(frases, textos, voz, original_wav, carpeta, conf_audio, salida, regis
         voz = elegir_voz(voz, registro)
     clips = sintetizar(textos, voz, carpeta, conf_audio.get("simultaneas_tts", 4), registro)
     original, tasa = leer_wav(original_wav)
+    segundos = len(original) / tasa
     pista, avisos = mezclar(frases, clips, original, tasa, conf_audio, registro)
     del original
-    return exportar(pista, tasa, salida, conf_audio.get("bitrate", "96k")), avisos
+    return exportar(pista, tasa, salida, bitrate_para(segundos, conf_audio)), avisos

@@ -68,9 +68,10 @@ def videos(acceso, ids):
     return out
 
 
-def localizaciones(acceso, yt_id, conf):
+def localizaciones(acceso, yt_id, conf, permitir_oculto=False):
     """Solo lectura (1 unidad): idioma por defecto y qué traducciones de título y descripción tiene el vídeo.
-    None si no existe, no es público o no es del canal (y entonces no se dice nada más de él)."""
+    None si no existe, no es del canal o no es público (u oculto, con `permitir_oculto`): entonces no se dice nada
+    más de él."""
     r = red.pedir(f"{API}/videos?part=snippet,status,localizations&id={yt_id}",
                   cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
     if not r.ok:
@@ -80,7 +81,8 @@ def localizaciones(acceso, yt_id, conf):
         return None
     v = items[0]
     sn, st = v.get("snippet") or {}, v.get("status") or {}
-    if sn.get("channelId") != conf["canal_id"] or st.get("privacyStatus") != "public":
+    validos = ("public", "unlisted") if permitir_oculto else ("public",)
+    if sn.get("channelId") != conf["canal_id"] or st.get("privacyStatus") not in validos:
         return None
     return {"default_language": sn.get("defaultLanguage") or "",
             "default_audio_language": sn.get("defaultAudioLanguage") or "",
@@ -107,13 +109,20 @@ def subidas(acceso, n=15):
     return item["id"], videos(acceso, [i for i in ids if i])
 
 
-def motivo_no_vale(v, conf, a_mano=False):
-    """"" si el vídeo se puede procesar; si no, por qué (sin dar su título: el registro es público)."""
+def motivo_no_vale(v, conf, a_mano=False, permitir_oculto=False):
+    """"" si el vídeo se puede procesar; si no, por qué (sin dar su título: el registro es público). Un vídeo
+    oculto solo vale pedido a mano (`a_mano` y `permitir_oculto`: modo discreto); uno privado o programado, nunca
+    (sin cookies, yt-dlp no puede bajarlo)."""
     if not v:
         return "no existe o no se puede leer"
     if v["canal"] != conf["canal_id"]:
         return "no es de Cacharrear con Juan"
-    if v["privacidad"] != "public":
+    if v["privacidad"] == "private":
+        return ("es privado o está programado (ponlo en Oculto, pídelo y, cuando acabe, prográmalo)" if a_mano
+                else "no es público")
+    if v["privacidad"] == "unlisted" and not (a_mano and permitir_oculto):
+        return "no es público"
+    if v["privacidad"] not in ("public", "unlisted"):
         return "no es público"
     if v["emision"] != "none":
         return "es un estreno o un directo que aún no ha terminado"

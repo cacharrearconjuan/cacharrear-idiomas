@@ -1,6 +1,11 @@
 """Orquestación: mirar si hay vídeos nuevos, procesar uno (audio → Whisper → traducciones → doblajes →
 paquete → YouTube y Telegram) y el diagnóstico. El estado (rama «estado», pública) solo guarda ids, títulos
-de vídeos públicos y en qué punto va cada uno."""
+de vídeos públicos y en qué punto va cada uno.
+
+Modo discreto (un vídeo en Oculto, pedido a mano para preparar sus idiomas antes de programarlo): ni su id ni su
+título van al estado, al registro público ni al paquete de GitHub; solo una huella (h:…) en «vistos» para que, cuando
+se publique, la ronda no lo repita. El título y los archivos van solo al grupo privado de Telegram."""
+import hashlib
 import json
 import os
 import shutil
@@ -76,6 +81,15 @@ def siguiente(e, conf, momento=None):
     return min(pend)[1] if pend else ""
 
 
+def huella_id(yt_id):
+    """Huella irreversible del id de un vídeo oculto (para «vistos», sin dar el id). Con clave (HMAC con
+    YT_CLIENT_SECRET, que tienen los dos pasos que la usan: «toca» y «publicar»): sin ella no se puede probar id por
+    id hasta dar con el bueno."""
+    import hmac
+    clave = os.environ.get("YT_CLIENT_SECRET", "").encode("utf-8")
+    return "h:" + hmac.new(clave or b"idiomas", str(yt_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
 def mirar(conf, ruta_estado, registro=print):
     """Apunta los vídeos largos públicos nuevos del canal y devuelve el id del que toca procesar ("" si nada).
     La primera vez solo apunta los que ya hay (el catálogo antiguo no se dobla de golpe)."""
@@ -86,7 +100,7 @@ def mirar(conf, ruta_estado, registro=print):
         raise youtube.FalloYouTube(f"la clave es de otro canal ({canal}), no de {conf['canal_nombre']}")
     primera = not e.get("desde")
     for v in lista:
-        if v["id"] in e["vistos"]:
+        if v["id"] in e["vistos"] or huella_id(v["id"]) in e["vistos"]:   # (huella: se preparó en Oculto)
             continue
         # Aún privado, oculto o sin emitir: ni se apunta (cuando salga público, se verá)
         if v["privacidad"] != "public" or v["emision"] != "none":
@@ -136,13 +150,12 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
             x["estado"] = "error"
         else:
             x["estado"] = "esperando"
-            x["reintentar_en"] = iso(ahora() + timedelta(hours=2 * int(x.get("intentos") or 1)))
+            # «No soy un robot» desde la IP de casa: insistir pronto lo empeora; 6 h
+            horas = 6 if _robot(error) else 2 * int(x.get("intentos") or 1)
+            x["reintentar_en"] = iso(ahora() + timedelta(hours=horas))
         x["actualizado"] = iso(ahora())
     x = _cambiar(ruta_estado, yt_id, cambio)
-    if "not a bot" in error or "Sign in to confirm" in error:
-        error_corto = "YouTube pide comprobar que no es un robot desde la conexión de casa (pasa si se bajan muchos vídeos)"
-    else:
-        error_corto = error
+    error_corto = _explicar(error)
     if x["estado"] == "error":
         entregar.mandar(f"⚠️ 🌍 No he podido sacar los idiomas de «{x.get('titulo', yt_id)}» tras "
                         f"{x.get('intentos')} intentos: {error_corto}. Pídelo a mano cuando quieras.")
@@ -150,6 +163,16 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
         entregar.mandar(f"⚠️ 🌍 No he podido rehacer los idiomas de «{x.get('titulo', yt_id)}»: {error_corto}. "
                         "Lo que ya estaba en YouTube sigue igual.")
     registro(f"[procesar] {yt_id}: {error}")
+
+
+def _robot(error):
+    return "not a bot" in str(error) or "Sign in to confirm" in str(error)
+
+
+def _explicar(error):
+    if _robot(error):
+        return "YouTube pide comprobar que no es un robot desde la conexión de casa (pasa si se bajan muchos vídeos)"
+    return str(error)
 
 
 def _guardar_ya(e, ruta_estado):
@@ -161,20 +184,53 @@ def _guardar_ya(e, ruta_estado):
                                timeout=600)
             if p.returncode:
                 print("[estado] no se pudo subir ya el estado: "
-                      + red.sin_urls((p.stdout + p.stderr).strip().splitlines()[-1:] or ["?"])[:160])
+                      + red.sin_urls(((p.stdout + p.stderr).strip().splitlines() or ["?"])[-1])[:160])
         except (OSError, subprocess.SubprocessError) as ex:
             print(f"[estado] no se pudo subir ya el estado: {type(ex).__name__}")
 
 
-def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print):
-    """Todo el paquete de un vídeo. True si llegó a Telegram."""
+def enmascarar(texto):
+    """Que Actions tape `texto` en el registro de este trabajo (solo dentro de GitHub Actions)."""
+    t = str(texto or "").strip()
+    if os.environ.get("GITHUB_ACTIONS") and len(t) >= 8:
+        for linea in t.splitlines():                # (::add-mask:: va por líneas)
+            if len(linea.strip()) >= 8:
+                print(f"::add-mask::{linea.strip()}", flush=True)
+
+
+def _tapar(registro, ocultar):
+    """`registro` que nunca escribe el id ni el título de un vídeo oculto (el registro de Actions es público)."""
+    ocultar = [t for t in ocultar if t]
+
+    def reg(m):
+        m = red.sin_urls(m)
+        for t in ocultar:
+            m = m.replace(t, "(oculto)")
+        registro(m)
+    return reg
+
+
+PUBLICADO = ("espanol", "titulos", "corregidos", "subtitulos")
+
+
+def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print, oculto=False):
+    """Todo el paquete de un vídeo (para el paso «publicar»). True si quedó preparado; None si no había nada que
+    hacer. `oculto` (o un vídeo en Oculto pedido a mano): modo discreto, ver arriba."""
     todos = list(conf["idiomas"])
     raros = [c for c in (idiomas or []) if c not in conf["idiomas"]]
     if raros:                                       # mejor avisar que ignorarlos en silencio
         entregar.mandar(f"🌍 No conozco estos idiomas: {', '.join(raros)}. Los que hay: {', '.join(todos)}.")
         registro(f"[procesar] idiomas desconocidos: {', '.join(raros)}")
         return False
-    if not fuente.proxy():
+    e = cargar(ruta_estado)
+    idiomas = list(idiomas or []) or todos
+    esp = conf.get("espanol") or {}
+    con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
+    previo = e["videos"].get(yt_id) or {}
+    # Pedido a mano solo de idiomas de títulos y con el español ya en YouTube: ni proxy, ni audio, ni Whisper
+    solo_titulos = not con_texto and ("es" in ((previo.get("en_youtube") or {}).get("espanol") or [])
+                                      or not esp.get("subir_subtitulos", True))
+    if not solo_titulos and not fuente.proxy():
         # Sin el proxy de casa no se puede bajar nada: ni se cuenta como intento del vídeo
         registro("[procesar] sin el proxy de casa (Tailscale u omv-yt-proxy): lo dejo para la próxima ronda")
         if a_mano:
@@ -182,83 +238,136 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
                             "cuando el OMV y el contenedor estén en marcha.")
             return False
         return None                                 # (ronda automática: no es un fallo, sale en verde)
-    e = cargar(ruta_estado)
     acceso = youtube.token_acceso()
     vs = youtube.videos(acceso, [yt_id])
     v = vs[0] if vs else None
-    motivo = youtube.motivo_no_vale(v, conf, a_mano=a_mano)
+    # Oculto solo si se pidió así desde el principio («toca» ya lo vio oculto): uno que pasa a Oculto a mitad no se
+    # cuela por otro camino (se avisa y ya)
+    motivo = youtube.motivo_no_vale(v, conf, a_mano=a_mano, permitir_oculto=oculto)
     if motivo:                                      # (ni el id ni el título en el registro: es público)
         registro(f"[procesar] el vídeo pedido no vale: {motivo}")
         if a_mano:
             entregar.mandar(f"🌍 No saco idiomas de https://youtu.be/{yt_id}: {motivo}.")
         if yt_id in e["videos"]:
-            fuera = "público" in motivo or "Cacharrear" in motivo   # ya no es público: fuera del estado público
+            fuera = any(p in motivo for p in ("público", "privado", "Cacharrear"))   # fuera del estado público
             _cambiar(ruta_estado, yt_id, lambda x: False if fuera else x.update(
                 estado="descartado", error=motivo, actualizado=iso(ahora())))
         return False
-    x = e["videos"].get(yt_id) or {}
-    if x.get("estado") in ("procesando", "preparado") and not _toca(x, ahora()):
-        registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
-        return None
-    x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
-    if x.get("estado") == "hecho":                  # (pedido a mano de un vídeo ya hecho: cuenta de intentos nueva,
-        x.update(intentos=0, rehaciendo=True)       #  y si falla se queda «hecho», no «error»)
-    x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()))
-    x.pop("reintentar_en", None)
-    _guardar_ya(e, ruta_estado)
-    # Al subirlo, estado.sh pudo mezclar lo que guardó otro trabajo: desde aquí se trabaja con lo del disco
-    e = cargar(ruta_estado)
-    x = e["videos"].get(yt_id) or {}
-    if x.get("estado") == "hecho":
-        registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
-        return None
-    idiomas = [c for c in (idiomas or todos)] or todos
-    carpeta = os.path.join(trabajo, "tmp", yt_id)
-    salida = os.path.join(trabajo, "salida", yt_id)
-    shutil.rmtree(carpeta, ignore_errors=True)
-    shutil.rmtree(salida, ignore_errors=True)
+    discreto = bool(oculto)
+    if discreto:
+        # Nada en el estado (ni id ni título) y nada de este vídeo en el registro público
+        enmascarar(yt_id)
+        enmascarar(v["titulo"])
+        registro = _tapar(registro, [yt_id, v["titulo"] if len(v["titulo"]) >= 8 else ""])
+        nombre, x = "_oculto", {}
+    else:
+        x = e["videos"].get(yt_id) or {}
+        if x.get("estado") in ("procesando", "preparado") and not _toca(x, ahora()):
+            registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
+            return None
+        x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
+        if x.get("estado") == "hecho":              # (pedido a mano de un vídeo ya hecho: cuenta de intentos nueva,
+            x.update(intentos=0, rehaciendo=True)   #  y si falla se queda «hecho», no «error»)
+        x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()))
+        x.pop("reintentar_en", None)
+        _guardar_ya(e, ruta_estado)
+        # Al subirlo, estado.sh pudo mezclar lo que guardó otro trabajo: desde aquí se trabaja con lo del disco
+        e = cargar(ruta_estado)
+        x = e["videos"].get(yt_id) or {}
+        if x.get("estado") == "hecho":
+            registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
+            return None
+        nombre = yt_id
+    carpeta = os.path.join(trabajo, "tmp", nombre)
+    salida = os.path.join(trabajo, "salida", nombre)
+
+    def limpiar():
+        shutil.rmtree(carpeta, ignore_errors=True)
+        shutil.rmtree(salida, ignore_errors=True)
+
+    def fallar(motivo):
+        if discreto:                                # (al grupo privado sí: con su título)
+            m = red.sin_urls(motivo)[:200]
+            registro(f"[procesar] {m}")
+            entregar.mandar(f"⚠️ 🌍 🔒 No he podido sacar los idiomas del vídeo oculto «{v['titulo']}»: "
+                            f"{_explicar(m)}. Pídelo otra vez cuando quieras.")
+            limpiar()
+        else:
+            _fallo(yt_id, ruta_estado, motivo, conf, registro)
+    limpiar()
     os.makedirs(carpeta)
     os.makedirs(salida)
     avisos = []
     t0 = time.time()
-    try:
-        audio = fuente.bajar_audio(yt_id, carpeta)
-        wav = fuente.a_wav(audio, os.path.join(carpeta, "original.wav"), conf["audio"]["tasa"])
-        frases = fuente.agrupar(fuente.transcribir(audio, carpeta, conf.get("glosario_no_traducir") or [], registro))
-        registro(f"[procesar] {len(frases)} frases en {time.time() - t0:.0f} s")
-    except Exception as ex:  # noqa: BLE001 (cualquier fallo aquí: se reintenta luego, nunca se queda colgado)
-        _fallo(yt_id, ruta_estado, f"{type(ex).__name__}: {ex}" if not isinstance(
-            ex, (fuente.FalloFuente, ia.FalloIA, youtube.FalloYouTube)) else str(ex), conf, registro)
-        return False
-    if sum(len(f["texto"].split()) for f in frases) < 30:
-        # Sin voz (solo música): no tiene sentido reintentarlo 4 veces
-        _cambiar(ruta_estado, yt_id, lambda x: x.update(estado="descartado", error="casi no se habla en el vídeo",
-                                                        actualizado=iso(ahora())))
-        entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
-        return False
-    # 1.º El español: la transcripción revisada es la base de todo (subtítulos en español, traducciones y, en
-    # YouTube, su doblaje y traducción automáticos)
-    esp = conf.get("espanol") or {}
-    if esp.get("corregir", True):
-        frases = traducir.corregir_espanol(conf, frases, registro)
-    if esp.get("subir_subtitulos", True):
-        with open(os.path.join(salida, "subtitulos_es.srt"), "w", encoding="utf-8") as f:
-            f.write(traducir.srt(frases, [x["texto"] for x in frases]))
+    frases, wav = [], None
+    if solo_titulos:
+        registro("[procesar] solo títulos y descripciones (el español ya está en YouTube): sin bajar el audio")
+    else:
+        try:
+            audio = fuente.bajar_audio(yt_id, carpeta)
+            wav = fuente.a_wav(audio, os.path.join(carpeta, "original.wav"), conf["audio"]["tasa"])
+            frases = fuente.agrupar(fuente.transcribir(audio, carpeta, conf.get("glosario_no_traducir") or [],
+                                                       registro))
+            registro(f"[procesar] {len(frases)} frases en {time.time() - t0:.0f} s")
+        except Exception as ex:  # noqa: BLE001 (cualquier fallo aquí: se reintenta luego, nunca se queda colgado)
+            fallar(f"{type(ex).__name__}: {ex}" if not isinstance(
+                ex, (fuente.FalloFuente, ia.FalloIA, youtube.FalloYouTube)) else str(ex))
+            return False
+        if sum(len(f["texto"].split()) for f in frases) < 30:
+            # Sin voz (solo música): no tiene sentido reintentarlo 4 veces
+            if not discreto:
+                _cambiar(ruta_estado, yt_id, lambda x: x.update(estado="descartado",
+                                                                error="casi no se habla en el vídeo",
+                                                                actualizado=iso(ahora())))
+            limpiar()
+            entregar.mandar(f"🔇 🌍 «{v['titulo']}» casi no tiene voz: no saco idiomas de él.")
+            return False
+        # 1.º El español: la transcripción revisada es la base de todo (subtítulos en español, traducciones y, en
+        # YouTube, su doblaje y traducción automáticos)
+        if esp.get("corregir", True):
+            frases = traducir.corregir_espanol(conf, frases, registro)
+        if esp.get("subir_subtitulos", True):
+            with open(os.path.join(salida, "subtitulos_es.srt"), "w", encoding="utf-8") as f:
+                f.write(traducir.srt(frases, [y["texto"] for y in frases]))
     # 2.º Títulos y descripciones en todos los idiomas: los que no hay, nuevos; los que ya están en YouTube (los de su
     # doblaje automático o de antes), revisados y corregidos solo si tienen errores de verdad
-    con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
-    try:
-        info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf) or {}
-    except youtube.FalloYouTube:
-        info = {}
-    ya = {youtube_edicion.normal(k): d for k, d in (info.get("_textos") or {}).items()}
+    info, leido = None, False
+    for intento in range(2):
+        try:
+            info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf, permitir_oculto=discreto)
+            leido = True
+            break
+        except youtube.FalloYouTube as ex:
+            registro(f"[procesar] no se pudieron leer las traducciones de YouTube ({red.sin_urls(ex)[:80]})")
+            if intento == 0:
+                time.sleep(3)
+    candidatos = idiomas
+    if not leido:                                   # (sin saber qué hay, ni se revisa ni se traduce a ciegas)
+        candidatos = [c for c in idiomas if conf["idiomas"][c].get("modo") != "titulos"]
+        saltados = [conf["idiomas"][c]["nombre"] for c in idiomas if c not in candidatos]
+        if saltados:
+            avisos.append("No pude leer las traducciones que ya tiene YouTube: sin revisar " + ", ".join(saltados))
+    ya = {youtube_edicion.normal(k): d for k, d in ((info or {}).get("_textos") or {}).items()}
+    # (lo que subimos o corregimos nosotros ya pasó las reglas y la revisión: no se vuelve a revisar en cada pasada)
+    corregidos_antes = set((x.get("en_youtube") or {}).get("corregidos") or []) | set(
+        (x.get("en_youtube") or {}).get("titulos") or [])
     nuevos, meta, corregir = [], {}, {}
-    for c in idiomas:
+    for c in candidatos:
         d = ya.get(youtube_edicion.normal(conf["idiomas"][c].get("yt") or c))
         if d is None:
             nuevos.append(c)
             continue
-        r = traducir.revisar(conf, c, v["titulo"], v["descripcion"], d, registro)
+        # Una corrección por idioma y vídeo: si ya se corrigió y sigue cumpliendo las reglas, no se le pasa otra vez el
+        # revisor (que no cambie el título en cada pasada); solo se rehace si rompe una regla objetiva
+        if c in corregidos_antes and not traducir.problema(
+                c, {"titulo": d.get("title"), "descripcion": d.get("description")}, v["titulo"], v["descripcion"]):
+            registro(f"[traducir] {c}: ya la subimos o corregimos y cumple las reglas: no la reviso otra vez")
+            continue
+        try:
+            r = traducir.revisar(conf, c, v["titulo"], v["descripcion"], d, registro)
+        except ia.FalloIA as ex:                    # (revisar ya no lanza; por si acaso, que no tumbe el vídeo)
+            registro(f"[traducir] {c}: no se pudo revisar ({str(ex)[:80]})")
+            r = None
         if r:
             meta[c] = {"titulo": r["titulo"], "descripcion": r["descripcion"]}
             # (huella de lo que había: si alguien lo cambia en Studio mientras tanto, no se pisa)
@@ -294,81 +403,130 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         except Exception as ex:  # noqa: BLE001 (un idioma sin voz no tumba los demás)
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin doblaje ({type(ex).__name__}: {red.sin_urls(ex)[:80]})")
     if con_texto and not textos:
-        _fallo(yt_id, ruta_estado, "no salió ningún subtítulo traducido", conf, registro)
+        fallar("no salió ningún subtítulo traducido")
         return False
-    # Antes de entregar nada (y de que el artefacto, que es público, lo suba): ¿sigue siendo público?
-    vs = youtube.videos(youtube.token_acceso(), [yt_id])
-    if not vs or vs[0]["privacidad"] != "public":
-        shutil.rmtree(salida, ignore_errors=True)
-        shutil.rmtree(carpeta, ignore_errors=True)
-        _cambiar(ruta_estado, yt_id, lambda x: False)
+    # Antes de entregar nada (y de que el artefacto, que es público, lo suba): ¿sigue siendo público (u oculto)?
+    try:
+        vs = youtube.videos(youtube.token_acceso(), [yt_id])
+    except youtube.FalloYouTube as ex:
+        fallar(str(ex))
+        return False
+    validos = ("public", "unlisted") if discreto else ("public",)
+    if not vs or vs[0]["privacidad"] not in validos:
+        limpiar()
+        if discreto:
+            entregar.mandar(f"🔒 🌍 «{v['titulo']}» ha pasado a privado o programado mientras se preparaba: no he "
+                            "subido nada. Ponlo en Oculto y pídelo otra vez.")
+        else:
+            _cambiar(ruta_estado, yt_id, lambda x: False)
         registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no entrego nada")
         return False
     entregar.empaquetar(salida, v, meta, conf, doblados, avisos)
-    # Lo que necesita el paso siguiente («publicar»: sube a YouTube lo que tiene API y manda a Telegram el resto)
+    # Lo que necesita el paso siguiente («publicar»: sube a YouTube lo que tiene API y manda a Telegram el resto).
+    # (Solo en el disco del trabajo: con un vídeo oculto no se sube a ningún sitio)
     with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
-        json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": idiomas, "completos": sorted(textos),
-                   "doblados": sorted(doblados), "corregir": corregir,
+        json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": candidatos, "completos": sorted(textos),
+                   "doblados": sorted(doblados), "corregir": corregir, "oculto": discreto,
                    "espanol": os.path.exists(os.path.join(salida, "subtitulos_es.srt")), "avisos": avisos},
                   f, ensure_ascii=False)
-
-    def final(x):
-        # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
-        x.update(estado="preparado", actualizado=iso(ahora()),
-                 idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
-                 doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
-    _cambiar(ruta_estado, yt_id, final)
+    if not discreto:
+        def final(x):
+            # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
+            x.update(estado="preparado", actualizado=iso(ahora()),
+                     idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
+                     doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
+        _cambiar(ruta_estado, yt_id, final)
     shutil.rmtree(carpeta, ignore_errors=True)
-    registro(f"[procesar] {yt_id}: preparado en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos))}; "
+    registro(f"[procesar] {yt_id}: preparado en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos)) or 'solo títulos'}; "
              f"doblados: {', '.join(doblados) or 'ninguno'})")
     return True
 
 
-def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
+def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
     """Paso aparte (es el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
-    subtítulos del paquete que dejó `procesar`, y manda a Telegram solo lo que hay que subir a mano (audio
-    doblado y miniaturas por idioma). True si llegó a Telegram; None si no había nada que publicar."""
-    salida = os.path.join(trabajo, "salida", yt_id)
+    subtítulos del paquete que dejó `procesar`, y manda a Telegram solo lo que hay que subir a mano (el audio
+    doblado). True si llegó a Telegram; None si no había nada que publicar."""
+    salida = os.path.join(trabajo, "salida", "_oculto" if oculto else yt_id)
     try:
         with open(os.path.join(salida, "publicar.json"), encoding="utf-8") as f:
             info = json.load(f)
     except (OSError, ValueError):
         return None
-    avisos = list(info.get("avisos") or [])
-    hecho = {"titulos": [], "subtitulos": []}
-    if conf.get("publicar_en_youtube", True):
-        hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro,
-                                             idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
-                                             espanol=bool(info.get("espanol")))
-        avisos += av
-        for a in av:                                # (el vídeo es público: los avisos también van al registro)
-            registro(f"[publicar] aviso: {a}")
-        if any("no es público" in a or "no es del canal" in a for a in av):
-            shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
-            _cambiar(ruta_estado, yt_id, lambda x: False)
-            registro("[publicar] el vídeo ya no es público: no entrego nada")
-            return False
-    ok = entregar.enviar(info, conf, salida, hecho, _enlace_artefacto(), avisos)
+    if info.get("id") != yt_id:                     # (otro vídeo: no se publica nada)
+        return None
+    # Oculto o no, lo dice el evento (este paso), no un archivo que escribió el paso sin la clave de edición
+    discreto = bool(oculto)
+    if bool(info.get("oculto")) != discreto:
+        registro("[publicar] el paquete no coincide con lo pedido (oculto o no): no publico nada")
+        return False
+    if discreto:
+        enmascarar(yt_id)
+        enmascarar(info.get("titulo"))
+        registro = _tapar(registro, [yt_id, info.get("titulo") if len(info.get("titulo") or "") >= 8 else ""])
+    try:
+        avisos = list(info.get("avisos") or [])
+        hecho = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": []}
+        if conf.get("publicar_en_youtube", True):
+            hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro,
+                                                 idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
+                                                 espanol=bool(info.get("espanol")), permitir_oculto=discreto)
+            avisos += av
+            if not discreto:                        # (vídeo público: los avisos también van al registro; los de uno
+                for a in av:                        #  oculto pueden citar su texto: solo a Telegram)
+                    registro(f"[publicar] aviso: {a}")
+            if any("no es público" in a or "no es del canal" in a for a in av):
+                shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
+                if discreto:
+                    entregar.mandar(f"🔒 🌍 «{info.get('titulo')}» ya no está en Oculto (¿privado o programado?): no he "
+                                    "subido nada. Ponlo en Oculto y pídelo otra vez.")
+                else:
+                    _cambiar(ruta_estado, yt_id, lambda x: False)
+                registro("[publicar] el vídeo ya no es público: no entrego nada")
+                return False
+        ok = entregar.enviar(info, conf, salida, hecho, "" if discreto else _enlace_artefacto(), avisos,
+                             oculto=discreto)
+        publicado = any(hecho.get(k) for k in PUBLICADO)
+        if discreto:
+            if ok or publicado:                     # (cuando se publique, la ronda lo reconoce por su huella)
+                e = cargar(ruta_estado)
+                h = huella_id(yt_id)
+                if h not in e["vistos"]:
+                    e["vistos"] = (e["vistos"] + [h])[-300:]
+                    guardar(e, ruta_estado)
+            registro(f"[publicar] (oculto): {'algo subido a YouTube' if publicado else 'nada subido a YouTube'}; "
+                     f"Telegram {'sí' if ok else 'no'}")
+            return ok
 
-    def final(x):
-        pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
-        for k in ("espanol", "titulos", "corregidos", "subtitulos"):
-            pub[k] = sorted(set(pub.get(k) or []) | set(hecho[k]))
-        x.pop("rehaciendo", None)
-        x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()))
-        if not ok:
-            x["error"] = "no llegó a Telegram"
-            if int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
-                x["estado"] = "error"               # (el paquete sigue 7 días en la ejecución de GitHub)
+        def final(x):
+            pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
+            for k in PUBLICADO:
+                pub[k] = sorted(set(pub.get(k) or []) | set(hecho.get(k) or []))
+            era = x.pop("rehaciendo", False)
+            x["actualizado"] = iso(ahora())
+            if ok:
+                x["estado"] = "hecho"
+                x.pop("error", None)
+                x.pop("reintentar_en", None)
+            elif era or publicado:
+                # Ya está en YouTube (o ya estaba hecho): no se repite todo (audio, Whisper, IA, voz) por Telegram
+                x["estado"] = "hecho"
+                x["error"] = "no llegó a Telegram (el paquete está 7 días en GitHub)"
+                x.pop("reintentar_en", None)
             else:
-                x["reintentar_en"] = iso(ahora() + timedelta(hours=1))
-        else:
-            x.pop("error", None)
-            x.pop("reintentar_en", None)
-    _cambiar(ruta_estado, yt_id, final)
-    registro(f"[publicar] {yt_id}: títulos {', '.join(hecho['titulos']) or 'ninguno'}; subtítulos "
-             f"{', '.join(hecho['subtitulos']) or 'ninguno'}; Telegram {'sí' if ok else 'no'}")
-    return ok
+                x["error"] = "no llegó a Telegram"
+                if int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
+                    x["estado"] = "error"           # (el paquete sigue 7 días en la ejecución de GitHub)
+                else:
+                    x["estado"] = "esperando"
+                    x["reintentar_en"] = iso(ahora() + timedelta(hours=1))
+        _cambiar(ruta_estado, yt_id, final)
+        registro(f"[publicar] {yt_id}: títulos nuevos {', '.join(hecho['titulos']) or 'ninguno'}; corregidos "
+                 f"{', '.join(hecho['corregidos']) or 'ninguno'}; subtítulos {', '.join(hecho['subtitulos']) or 'ninguno'}"
+                 f"; Telegram {'sí' if ok else 'no'}")
+        return ok
+    finally:
+        if discreto:
+            shutil.rmtree(salida, ignore_errors=True)
 
 
 def _probar(nombre, f):
@@ -380,8 +538,29 @@ def _probar(nombre, f):
         return False
 
 
-def diagnostico(conf, video_id=""):
+def _proxy_responde():
+    """generate_204 de YouTube por el proxy de casa (una petición: no se baja nada ni se pregunta por un vídeo)."""
+    import urllib.request
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({"https": fuente.proxy(), "http": fuente.proxy()}))
+    try:
+        with op.open("https://www.youtube.com/generate_204", timeout=20) as r:
+            return r.status
+    except Exception as ex:  # noqa: BLE001
+        raise RuntimeError(f"el proxy no responde ({type(ex).__name__})") from None
+
+
+def diagnostico(conf, video_id="", parte="todo"):
+    """Comprueba claves y servicios sin escribir nada. `parte`: "todo", "resto" (todo menos la clave de edición) o
+    "edicion" (solo la clave de edición: en GitHub va en un paso aparte, sin yt-dlp ni edge-tts al lado)."""
     ok = True
+
+    def edicion():
+        if not youtube_edicion.credenciales():
+            raise RuntimeError("falta YT_REFRESH_TOKEN_IDIOMAS: títulos y subtítulos no se subirán solos")
+        youtube_edicion.token_acceso()              # (solo renueva el acceso y mira el permiso: no escribe nada)
+        return "clave de edición válida (youtube.force-ssl)"
+    if parte == "edicion":
+        return _probar("YouTube (clave de edición)", edicion)
 
     def canal():
         cid, lista = youtube.subidas(youtube.token_acceso(), 5)
@@ -392,11 +571,12 @@ def diagnostico(conf, video_id=""):
     def proxy():
         if not fuente.proxy():
             raise RuntimeError("no hay YT_PROXY (Tailscale o el contenedor omv-yt-proxy)")
-        _, lista = youtube.subidas(youtube.token_acceso(), 15)
-        publico = next((v for v in lista if v["privacidad"] == "public" and v["emision"] == "none"), None)
-        if publico:                                 # yt-dlp de verdad (con node) por el proxy, sin bajar nada
-            fuente._ytdlp(["--simulate", "-f", "ba/b", f"https://www.youtube.com/watch?v={publico['id']}"], 300)
-        return "yt-dlp llega a YouTube por el proxy de casa"
+        if not shutil.which("yt-dlp"):
+            raise RuntimeError("no hay yt-dlp")
+        estado = _proxy_responde()
+        if estado != 204:
+            raise RuntimeError(f"YouTube respondió {estado} por el proxy")
+        return "YouTube responde por el proxy de casa (204) y yt-dlp está instalado"
     ok &= _probar("Proxy de casa y yt-dlp", proxy)
     ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000) and "responde")
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
@@ -438,11 +618,7 @@ def diagnostico(conf, video_id=""):
         return (f"{vid}: defaultLanguage={info['default_language'] or '(vacío)'}; "
                 f"defaultAudioLanguage={info['default_audio_language'] or '(vacío)'}; localizations: {cods}")
     ok &= _probar("YouTube (localizations, solo lectura)", localizaciones)
-    def edicion():
-        if not youtube_edicion.credenciales():
-            raise RuntimeError("falta YT_REFRESH_TOKEN_IDIOMAS: títulos y subtítulos no se subirán solos")
-        youtube_edicion.token_acceso()              # (solo renueva el acceso y mira el permiso: no escribe nada)
-        return "clave de edición válida (youtube.force-ssl)"
-    ok &= _probar("YouTube (clave de edición)", edicion)
+    if parte == "todo":
+        ok &= _probar("YouTube (clave de edición)", edicion)
     ok &= _probar("Telegram (solo enviar)", lambda: f"el bot llega al grupo ({entregar.comprobar_chat()})")
     return ok

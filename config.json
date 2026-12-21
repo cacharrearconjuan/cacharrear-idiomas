@@ -13,18 +13,19 @@
     "USB", "BIOS", "UEFI", "SSD", "Payload Manager", "Y2JB", "Webkit", "Kstuff", "GoldHEN", "etaHEN"
   ],
   "idiomas": {
-    "en":    {"nombre": "Inglés (EE. UU.)",   "modo": "titulos"     , "yt": "en",      "doblar": false, "voz": "en-US-AndrewMultilingualNeural", "rtl": false},
-    "pt-BR": {"nombre": "Portugués (Brasil)", "modo": "titulos"     , "yt": "pt-BR",   "doblar": false, "voz": "pt-BR-AntonioNeural",            "rtl": false},
-    "ar":    {"nombre": "Árabe",              "modo": "titulos"     , "yt": "ar",      "doblar": false, "voz": "ar-SA-HamedNeural",              "rtl": true},
-    "fr":    {"nombre": "Francés",            "modo": "completo",     "yt": "fr",      "doblar": true,  "voz": "fr-FR-YvesNeural",               "rtl": false},
-    "zh-CN": {"nombre": "Chino simplificado", "modo": "completo",     "yt": "zh-Hans", "doblar": true,  "voz": "zh-CN-YunxiNeural",              "rtl": false},
-    "hi":    {"nombre": "Hindi",              "modo": "completo",     "yt": "hi",      "doblar": true,  "voz": "hi-IN-MadhurNeural",             "rtl": false},
-    "id":    {"nombre": "Indonesio",          "modo": "texto",        "yt": "id",      "doblar": false, "voz": "id-ID-ArdiNeural",               "rtl": false},
-    "ru":    {"nombre": "Ruso",               "modo": "texto",        "yt": "ru",      "doblar": false, "voz": "ru-RU-DmitryNeural",             "rtl": false}
+    "en":    {"nombre": "Inglés (EE. UU.)",   "modo": "titulos"     , "yt": "en",      "doblar": false, "voz": "en-US-AndrewMultilingualNeural"},
+    "pt-BR": {"nombre": "Portugués (Brasil)", "modo": "titulos"     , "yt": "pt-BR",   "doblar": false, "voz": "pt-BR-AntonioNeural"},
+    "ar":    {"nombre": "Árabe",              "modo": "titulos"     , "yt": "ar",      "doblar": false, "voz": "ar-SA-HamedNeural"},
+    "fr":    {"nombre": "Francés",            "modo": "completo",     "yt": "fr",      "doblar": true,  "voz": "fr-FR-YvesNeural"},
+    "zh-CN": {"nombre": "Chino simplificado", "modo": "completo",     "yt": "zh-Hans", "doblar": true,  "voz": "zh-CN-YunxiNeural"},
+    "hi":    {"nombre": "Hindi",              "modo": "completo",     "yt": "hi",      "doblar": true,  "voz": "hi-IN-MadhurNeural"},
+    "id":    {"nombre": "Indonesio",          "modo": "texto",        "yt": "id",      "doblar": false, "voz": "id-ID-ArdiNeural"},
+    "ru":    {"nombre": "Ruso",               "modo": "texto",        "yt": "ru",      "doblar": false, "voz": "ru-RU-DmitryNeural"}
   },
   "ia": {
     "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "modelos_texto": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-helium"],
+    "modelos_titulos": ["gemini-3.8-flash", "gemini-helium", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     "separacion_s": 5,
     "separacion_flash_s": 13,
     "frases_por_tanda": 65
@@ -36,7 +37,7 @@
     "pausa_fondo_s": 1.5,
     "volumen_fondo": 0.85,
     "rampa_ms": 80,
-    "bitrate": "96k",
+    "bitrate": "64k",
     "simultaneas_tts": 4
   },
   "telegram_max_mb": 48

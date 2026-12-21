@@ -1,8 +1,9 @@
 """python -m idiomas toca | mirar | procesar | publicar | diagnostico
 
 Lo que se escribe a mano al lanzar el workflow (el vídeo y los idiomas) se lee del evento de GitHub
-(GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público,
-y un vídeo oculto pedido por error no debe salir ahí."""
+(GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público.
+Un vídeo en Oculto pedido a mano (modo discreto) no pasa a los pasos siguientes por su id sino como «_oculto»: cada
+paso vuelve a leer el id del evento y lo enmascara (::add-mask::) antes de nada."""
 import argparse
 import json
 import os
@@ -27,44 +28,69 @@ def main():
     a.add_argument("--estado", default="_estado/estado.json")
     a.add_argument("--trabajo", default="trabajo")
     a.add_argument("--a-mano", action="store_true", help="pedido a mano: avisa si no vale y admite vídeos largos")
+    a.add_argument("--solo-edicion", action="store_true", help="diagnóstico: solo la clave de edición")
+    a.add_argument("--sin-edicion", action="store_true", help="diagnóstico: todo menos la clave de edición")
     x = a.parse_args()
     conf = principal.cargar_conf()
     ent = entradas()
     if x.modo == "diagnostico":
         # (el vídeo, opcional, también del evento; y solo si tiene pinta de id: nunca otra cosa al registro)
-        sys.exit(0 if principal.diagnostico(conf, youtube.id_de(x.video or ent.get("video"))) else 1)
+        parte = "edicion" if x.solo_edicion else "resto" if x.sin_edicion else "todo"
+        sys.exit(0 if principal.diagnostico(conf, youtube.id_de(x.video or ent.get("video")), parte) else 1)
     if x.modo == "toca":
         # Qué vídeo procesar en este trabajo: el pedido a mano (solo si vale: público, del canal…) o el siguiente
         # pendiente. Solo un id que vale llega a los pasos siguientes (y a sus registros)
         if (ent.get("modo") or "mirar") == "procesar":
-            vid = youtube.id_de(ent.get("video"))
+            vid, oculto = youtube.id_de(ent.get("video")), False
             if not vid:
                 entregar.mandar("🌍 Para procesar hace falta el enlace o el id del vídeo.")
-                vid = ""
             else:
                 vs = youtube.videos(youtube.token_acceso(), [vid])
-                motivo = youtube.motivo_no_vale(vs[0] if vs else None, conf, a_mano=True)
+                v = vs[0] if vs else None
+                motivo = youtube.motivo_no_vale(v, conf, a_mano=True, permitir_oculto=True)
                 if motivo:
                     print(f"[toca] el vídeo pedido no vale: {motivo}")
                     entregar.mandar(f"🌍 No saco idiomas de https://youtu.be/{vid}: {motivo}.")
                     vid = ""
-            principal.salida_github("video", vid)
+                elif v["privacidad"] == "unlisted":
+                    oculto = True               # (hasta aquí nada ha escrito el id)
+                    principal.enmascarar(vid)
+                    principal.enmascarar(v["titulo"])
+                    print("[toca] vídeo oculto pedido a mano: modo discreto (ni id ni título en el registro)")
+            principal.salida_github("video", "_oculto" if oculto else vid)
             principal.salida_github("a_mano", "1" if vid else "")
+            principal.salida_github("oculto", "1" if oculto else "0")
         else:
             principal.salida_github("video", principal.mirar(conf, x.estado))
         return
     if x.modo == "mirar":
         principal.salida_github("video", principal.mirar(conf, x.estado))
         return
-    vid = youtube.id_de(x.video)
+    oculto = x.video == "_oculto"
+    if oculto:                                      # (el id de verdad, solo del evento, y enmascarado ya)
+        vid = youtube.id_de(ent.get("video"))
+        principal.enmascarar(vid)
+    else:
+        vid = youtube.id_de(x.video)
     if not vid:
         sys.exit("falta --video (id o enlace de YouTube)")
-    if x.modo == "publicar":
-        ok = principal.publicar(conf, x.estado, vid, x.trabajo)
-        sys.exit(0 if ok or ok is None else 1)
-    idiomas = x.idiomas or (ent.get("idiomas") if x.a_mano else "") or ""
-    ok = principal.procesar(conf, x.estado, vid, x.trabajo,
-                            [i.strip() for i in idiomas.split(",") if i.strip()] or None, a_mano=x.a_mano)
+    idiomas = x.idiomas or (ent.get("idiomas") if (x.a_mano or oculto) else "") or ""
+    try:
+        if x.modo == "publicar":
+            ok = principal.publicar(conf, x.estado, vid, x.trabajo, oculto=oculto)
+        else:
+            ok = principal.procesar(conf, x.estado, vid, x.trabajo,
+                                    [i.strip() for i in idiomas.split(",") if i.strip()] or None,
+                                    a_mano=x.a_mano or oculto, oculto=oculto)
+    except Exception as ex:  # noqa: BLE001
+        if not oculto:
+            raise
+        # Vídeo oculto: ni el error entero ni la traza al registro público (podrían citar su texto); solo el tipo,
+        # y el aviso al grupo privado
+        print(f"[{x.modo}] (oculto): fallo inesperado ({type(ex).__name__})")
+        entregar.mandar(f"⚠️ 🌍 🔒 Fallo inesperado con el vídeo oculto ({x.modo}): {type(ex).__name__}. "
+                        "Pídelo otra vez; si se repite, mira el código.")
+        sys.exit(1)
     # En rojo en Actions si no llegó el paquete; None = nada que hacer (sin proxy en una ronda automática, o ya en
     # marcha en otro trabajo): en verde, para no mandar correos de fallo cada 3 h con el OMV apagado
     sys.exit(0 if ok or ok is None else 1)

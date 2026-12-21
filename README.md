@@ -10,7 +10,9 @@ Orden de cada vídeo:
    doblaje y la traducción automáticos de YouTube.
 2. **Títulos y descripciones en todos los idiomas.** Los que no hay se traducen; los que ya hay (los del doblaje
    automático de YouTube o de antes) se revisan y **solo se corrigen si tienen errores de verdad** (otro idioma,
-   sentido cambiado, nombres técnicos traducidos, enlaces o capítulos rotos). El español no se toca nunca.
+   sentido cambiado, nombres técnicos traducidos, enlaces o capítulos rotos). Cada error tiene que citar el trozo
+   exacto que falla, y cada idioma se corrige como mucho una vez por vídeo (después solo si rompe una regla
+   objetiva). Los hashtags del canal se quedan siempre como en español. El español no se toca nunca.
 3. **Subtítulos** y, donde toca, **doblaje**.
 
 | Idioma | `modo` | Título y descripción | Subtítulos | Audio doblado |
@@ -24,27 +26,30 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
 
 ## Cómo funciona
 
-1. **Mirar** (cada 3 h): lee las últimas subidas del canal (solo lectura). Un vídeo largo, público y ya emitido
-   queda pendiente. La primera vez solo apunta los que ya hay: el catálogo antiguo no se dobla de golpe. Los
-   privados u ocultos ni se apuntan; cuando salgan públicos, se verán.
+1. **Mirar** (cada 30 min con cron-job.org, y cada 3 h de respaldo): lee las últimas subidas del canal (solo
+   lectura). Un vídeo largo, público y ya emitido queda pendiente. La primera vez solo apunta los que ya hay: el
+   catálogo antiguo no se dobla de golpe. Los privados u ocultos ni se apuntan; cuando salgan públicos, se verán
+   (salvo los que ya se prepararon en Oculto: ver abajo).
 2. **Lo que se dice**: el audio se baja por el proxy de casa (yt-dlp por `omv-yt-proxy` con Tailscale; sin él
-   no se llama a YouTube) y Whisper (Groq, gratis) lo transcribe con el vocabulario del canal. Las frases se
-   juntan en trozos naturales de 3 a 8 s.
-3. **Traducción** (Gemini con la clave propia, nivel gratis: 3.5 y 3.1 Flash-Lite, y de respaldo 3.8 Flash y
-   Helium):
+   no se llama a YouTube; solo audio, con calma entre peticiones) y Whisper (Groq, gratis) lo transcribe con el
+   vocabulario del canal. Las frases se juntan en trozos naturales de 3 a 8 s.
+3. **Traducción** (Gemini con la clave propia, nivel gratis):
    - título (≤ 100 caracteres) y descripción, con todos los enlaces, capítulos y hashtags intactos (si falta
-     alguno, se pide a otro modelo);
-   - subtítulos frase a frase, ajustados a los segundos que dura cada frase, para que el doblaje quepa.
+     alguno, se pide a otro modelo; si solo se pasa de largo, se pide que lo acorte). Aquí van primero 3.8 Flash y
+     Helium, que se equivocan menos;
+   - subtítulos frase a frase, ajustados a los segundos que dura cada frase, para que el doblaje quepa (aquí,
+     primero 3.5 y 3.1 Flash-Lite, que tienen más cupo).
 4. **Doblaje** (edge-tts, voces neuronales de Microsoft sin clave):
    - cada frase suena en el segundo en que la dice Juan;
    - si no cabe, se acelera como mucho ×1,24 y, si aun así no cabe, la siguiente espera en vez de pisarse;
    - del audio original solo se oyen las pausas sin voz de más de 1,5 s (nunca la voz en español debajo);
-   - -14 LUFS, AAC a 96 kbit/s y 48 kHz.
+   - -14 LUFS, AAC mono a 48 kHz: 64 kbit/s, o 48 kbit/s si el vídeo pasa de 1 h (para que quepa en Telegram).
 5. **Publicar** (paso aparte, el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
    subtítulos de francés, chino e hindi. Blindajes: solo cuatro peticiones permitidas y siempre sobre ese vídeo
    (nunca borrar, nunca tocar el título original, la privacidad ni otra cosa); antes de escribir, comprueba que
-   el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas y
-   no se pisan; no sube subtítulos de un idioma que ya los tiene.
+   el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas
+   salvo las corregidas, y nunca si alguien las cambió en Studio desde la revisión; no sube subtítulos de un idioma
+   que ya los tiene; con la cuota del día agotada, para.
 6. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (el audio de
    cada idioma doblado), con el enlace a Studio. El paquete entero queda 7 días en la ejecución de GitHub.
 
@@ -69,25 +74,42 @@ Actions → **idiomas** → *Run workflow*:
 
 - `diagnostico`: comprueba claves, proxy, Gemini, voces (con una síntesis real) y Telegram, y lee en solo lectura
   el idioma por defecto y las traducciones de título que ya tiene un vídeo (el de `video`, o el último largo público).
-- `procesar` con `video` = enlace o id: hace ese vídeo (público y del canal). Opcional: `idiomas` (p. ej. `fr,hi`).
-- `mirar`: lo mismo que hace solo cada 3 h.
+- `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal). Opcional: `idiomas`
+  (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español ya está subido, ni baja el audio.
+- `mirar`: lo mismo que hace solo cada 30 min.
+
+### Preparar un vídeo antes de programarlo (Oculto → Programado)
+
+1. Sube el vídeo en **Oculto** (no Privado ni Programado: así yt-dlp puede bajarlo sin cookies).
+2. Lanza `procesar` con su enlace. Va en **modo discreto**: ni su id ni su título salen en el registro de Actions
+   (`::add-mask::` y se escribe «(oculto)»), ni en la rama `estado`, ni hay paquete en GitHub. Al grupo de Telegram
+   sí llega todo (título, enlace a Studio, audios).
+3. Sube los audios en Studio y pásalo a **Programado**. Cuando se publique, la ronda no lo repite: lo reconoce por
+   una huella irreversible de su id (`h:…`) en «vistos».
+
+Un vídeo privado o ya programado no se puede procesar (avisa de ponerlo en Oculto primero).
 
 ## Reglas
 
-- Todo es público (repo, registros, artefactos y rama `estado`): solo se procesan vídeos públicos del canal
-  `UC6efY3r4Oiy0ns4ZEAVw4_A`. En el estado y los registros no hay nada de vídeos privados, ni direcciones de
-  googlevideo, ni la IP de casa (`::add-mask::`, `sin_urls`), ni claves.
+- Todo es público (repo, registros, artefactos y rama `estado`): solo se procesan vídeos del canal
+  `UC6efY3r4Oiy0ns4ZEAVw4_A`, públicos (o, pedidos a mano, ocultos en modo discreto). En el estado y los registros
+  no hay nada de vídeos privados u ocultos, ni direcciones de googlevideo, ni la IP de casa (`::add-mask::`,
+  `sin_urls`), ni claves.
 - Sin cookies de YouTube en la nube. Acciones fijadas por SHA y permisos mínimos; los secretos solo en los pasos
   que los usan.
 - Lo que se escribe a mano al lanzar el workflow (vídeo, idiomas) lo lee Python del propio evento
   (`GITHUB_EVENT_PATH`), nunca de `env:`, porque Actions enseña el `env:` de cada paso en el registro público.
-  A los pasos siguientes solo pasa un id ya comprobado (público y del canal).
-- Sin el proxy de casa, el trabajo sale sin gastar un intento del vídeo. Hasta 45 min solo; a mano, hasta 90.
+  A los pasos siguientes solo pasa un id ya comprobado (público y del canal) o «_oculto».
+- Dos colas en Actions: las rondas (cron-job.org y la de cada 3 h) en una y los pedidos a mano en otra, para que
+  una ronda nunca cancele un pedido que espera.
+- Sin el proxy de casa, el trabajo sale sin gastar un intento del vídeo. Si YouTube pide «no soy un robot», se
+  reintenta a las 6 h. Hasta 45 min solo; a mano, hasta 90.
 
 ## Pruebas
 
 ```
 python -m pytest -q tests/
+python tests/test_idiomas.py
 ```
 
 Sin red (se simula). Las de audio usan ffmpeg de verdad si está instalado.

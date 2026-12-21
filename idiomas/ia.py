@@ -1,5 +1,6 @@
 """Gemini con la clave propia de Google AI Studio (GEMINI_API_KEY, nivel gratis), por su API compatible con
-OpenAI. Modelos en cascada (config.json → ia.modelos_texto), con:
+OpenAI. Modelos en cascada (config.json → ia.modelos_texto para las tandas de frases; ia.modelos_titulos, con los
+Flash delante, para títulos y revisiones, que son pocas llamadas y donde un Flash-Lite se equivoca más), con:
 - separación mínima entre llamadas al mismo modelo (Flash-Lite: 15 por minuto);
 - 429 del minuto: una espera (lo que diga Retry-After, entre 20 y 65 s) y un reintento; si vuelve, ese modelo
   se aparta 75 s y se pasa al siguiente;
@@ -96,14 +97,14 @@ def _llamar(conf, modelo, mensajes, max_tokens):
     return out
 
 
-def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=print):
-    """El JSON que devuelva el primer modelo que responda bien. `contenido`: texto o lista (texto + imagen).
+def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=print, modelos=None):
+    """El JSON que devuelva el primer modelo que responda bien (de `modelos`, o de ia.modelos_texto).
     `validar(out)` puede lanzar FalloIA para probar el siguiente modelo."""
     if not clave():
         raise FalloIA("falta GEMINI_API_KEY")
     if ESTADO["clave_mal"]:
         raise FalloIA("Google rechazó la clave")
-    modelos = conf["ia"]["modelos_texto"]
+    modelos = list(modelos or conf["ia"]["modelos_texto"])
     mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": contenido}]
     motivos = []
     # Si todos están con el minuto lleno (y ninguno gastado del todo), se espera al primero que se libere en vez

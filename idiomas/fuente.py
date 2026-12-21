@@ -1,4 +1,4 @@
-"""El vídeo original: su audio (por el proxy de casa, nunca sin él), lo que se dice (Whisper) y la miniatura.
+"""El vídeo original: su audio (por el proxy de casa, nunca sin él) y lo que se dice (Whisper).
 
 - Toda llamada a YouTube con yt-dlp pasa por YT_PROXY (omv-yt-proxy por Tailscale). Sin él, falla cerrado.
 - Lo que se dice sale de Whisper (Groq, whisper-large-v3-turbo, gratis) sobre ese audio: frases limpias, con
@@ -40,8 +40,12 @@ def _ytdlp(args, timeout=1800):
 
 
 def bajar_audio(yt_id, carpeta):
-    """El audio original del vídeo (lo mejor que haya, solo audio) → ruta del archivo."""
-    _ytdlp(["-f", "ba/b", "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
+    """El audio original del vídeo (solo audio, hasta 128 kbit/s; el vídeo entero solo si YouTube no da el audio
+    aparte) → ruta del archivo. Con
+    calma entre peticiones (--sleep-requests): todo sale por la conexión de casa y YouTube pide «no soy un robot»
+    si ve muchas seguidas."""
+    _ytdlp(["-f", "ba[abr<=128]/ba/b", "--no-playlist", "--sleep-requests", "1.5",
+            "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
     hechos = [x for x in glob.glob(os.path.join(carpeta, "original.*")) if not x.endswith((".part", ".ytdl"))]
     if not hechos:
         raise FalloFuente("yt-dlp no dejó el audio")

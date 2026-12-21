@@ -157,20 +157,24 @@ class TestGemini(ConRed):
         def g(u, c, d, m):
             texto = json.loads(d)["messages"][1]["content"]
             llamadas.append(texto)
+            if "You shorten" in json.loads(d)["messages"][0]["content"]:   # (el hindi, largo: se pide acortar)
+                return gemini({"titulo": "शीर्षक", "descripcion": "https://github.com/x/y\n00:00 परिचय\n01:30 स्थापना\n#PS5"})
             idioma = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
             if len(llamadas) == 1:
                 return gemini({"titulo": "T", "descripcion": "sin enlaces"})
             if idioma == "zh-CN":                               # el enlace con su punto chino pegado vale
                 return gemini({"titulo": "标题", "descripcion": "下载：https://github.com/x/y。\n00:00 简介\n01:30 安装\n#PS5"})
             if idioma == "hi":                                  # más de 5000 bytes: no vale (cada letra, 3 bytes)
-                return gemini({"titulo": "शीर्षक", "descripcion": "https://github.com/x/y 00:00 01:30 " + "क" * 1700})
+                return gemini({"titulo": "शीर्षक", "descripcion": "https://github.com/x/y\n00:00 a\n01:30 b\n#PS5 "
+                                                                    + "क" * 1700})
             return gemini({"titulo": f"Titre {idioma}", "descripcion": "Download: https://github.com/x/y\n00:00 Intro\n"
                                                                      "01:30 Install\n#PS5"})
         self.rutas["generativelanguage"] = g
         out = traducir.metadatos(CONF, "Truco PS5", desc, list(CONF["idiomas"]), lambda *_: None)
         self.assertEqual(out["en"]["titulo"], "Titre en")
         self.assertEqual(out["zh-CN"]["titulo"], "标题")
-        self.assertNotIn("hi", out)                             # ese idioma se queda fuera; los demás siguen
+        # El hindi se pasaba de 5000 bytes: en vez de rendirse, se pide que lo acorte (con su medida)
+        self.assertEqual(out["hi"]["descripcion"].splitlines()[1], "00:00 परिचय")
         # Los hashtags del canal se quedan como en español: uno traducido no vale
         self.assertIn("hashtags", traducir.problema("fr", {"titulo": "T", "descripcion": "https://github.com/x/y\n"
                                                            "00:00 a\n01:30 b\n#PS5Francais"}, "Truco PS5", desc))
@@ -444,8 +448,13 @@ class TestPaqueteEntero(ConRed):
         self.assertTrue(ok)
         self.assertEqual(principal.cargar(ruta)["videos"]["abcdefghijk"]["estado"], "preparado")
         self.assertEqual(enviados, [])                         # procesar ya no manda nada: lo hace publicar
-        z = zipfile.ZipFile(os.path.join(d, "trabajo", "salida", "idiomas_abcdefghijk.zip"))
-        nombres = set(z.namelist())
+        carpeta = os.path.join(d, "trabajo", "salida", "abcdefghijk")
+        nombres = set(os.listdir(carpeta)) - {"publicar.json"}
+        self.assertFalse([x for x in os.listdir(os.path.join(d, "trabajo", "salida")) if x.endswith(".zip")])
+
+        class Z:                                                # (lo que antes iba en el ZIP, leído de la carpeta)
+            read = staticmethod(lambda x: open(os.path.join(carpeta, x), "rb").read())
+        z = Z()
         completos = {"fr", "zh-CN", "hi", "id", "ru"}        # (indonesio y ruso: subtítulos, sin doblaje)
         self.assertTrue({"LEEME_SUBIR.txt", "titulos_y_descripciones.json"} | {
                          "audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"} <= nombres)
@@ -480,7 +489,7 @@ class TestPaqueteEntero(ConRed):
         self.assertFalse([u for u, _ in self.pedidos if "getUpdates" in u])   # nunca lee mensajes
         x = principal.cargar(ruta)["videos"]["abcdefghijk"]
         self.assertEqual(x["estado"], "hecho")
-        self.assertEqual(x["en_youtube"], {"espanol": ["es"], "titulos": sorted(set(CONF["idiomas"])),
+        self.assertEqual(x["en_youtube"], {"espanol": ["es"], "titulos": sorted(set(CONF["idiomas"]) - {"en"}),
                                            "corregidos": [], "subtitulos": ["fr", "hi", "id", "ru", "zh-CN"]})
         shutil.rmtree(d, ignore_errors=True)
 
@@ -545,15 +554,22 @@ class TestRevision(ConRed):
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), \
                 mock.patch.object(entregar, "mandar", mensajes.append):
             cli.main()
-        self.assertEqual(open(salida).read(), "video=\na_mano=\n")      # nada para los pasos siguientes
-        self.assertIn("no es público", mensajes[0])
+        # Oculto pedido a mano: modo discreto (ni el id llega a los pasos siguientes)
+        self.assertEqual(open(salida).read(), "video=_oculto\na_mano=1\noculto=1\n")
+        self.assertEqual(mensajes, [])
+        # Privado (o programado): no vale, con el aviso de ponerlo en Oculto
+        os.remove(salida)
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": "oculto00001", "snippet": {
+            "title": "secreto", "channelId": CONF["canal_id"], "liveBroadcastContent": "none"},
+            "status": {"privacyStatus": "private"}, "contentDetails": {"duration": "PT10M"}}]})
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), \
+                mock.patch.object(entregar, "mandar", mensajes.append):
+            cli.main()
+        self.assertEqual(open(salida).read(), "video=\na_mano=\noculto=0\n")
+        self.assertIn("ponlo en Oculto", mensajes[0])
         shutil.rmtree(d, ignore_errors=True)
 
 
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCorrecciones(unittest.TestCase):
@@ -728,17 +744,21 @@ class TestEdicionYouTube(ConRed):
         puts = []
 
         def v(url, cab, datos, metodo):
-            if metodo == "PUT":
+            if metodo == "PUT":                                 # (la respuesta sin localizations: se vuelve a leer)
                 puts.append(json.loads(datos))
+                locs.update(json.loads(datos)["localizations"])
                 return resp(200, {})
             return self._video(locs)
         self.rutas["/videos?"] = v
         meta = {c: {"titulo": t, "descripcion": "D"} for c, t in (("fr", "T fr"), ("zh-CN", "新标题"), ("en", "T en"),
                                                                 ("hi", "नया शीर्षक"))}
-        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
+        puestos, corr, _, ya = self.ye.publicar_titulos("t", "abcdefghijk", CONF, meta, lambda *_: None)
+        self.assertEqual(sorted(ya), ["en", "zh-CN"])
+        self.assertEqual(sorted(puestos), ["fr", "hi"])
         self.assertEqual(set(puts[0]["localizations"]), {"en-US", "zh-CN", "fr", "hi"})   # en y zh ya estaban
         self.assertEqual(puts[0]["localizations"]["en-US"], {"title": "A", "description": "B"})
         self.assertEqual(corr, [])
+        self.assertEqual(len([p for p in self.pedidos if "/videos?" in p[0]]), 3)   # leer, PUT y comprobar
         self.assertEqual(puts[0]["localizations"]["zh-CN"], {"title": "已有的标题", "description": "x"})
 
     def test_rehace_solo_la_traduccion_mala_de_un_idioma_completo(self):
@@ -757,16 +777,16 @@ class TestEdicionYouTube(ConRed):
         self.rutas["/videos?"] = v
         nuevo = {"zh-CN": {"titulo": "如何安装 AtlasOS", "descripcion": ""}}
         # Sin la huella de la revisión, no se toca
-        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None)
+        puestos, corr, _, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None)
         self.assertEqual((puts, corr), ([], []))
         # Con una huella de otra versión (alguien la cambió en Studio), tampoco
-        puestos, corr, av = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
-                                                     {"zh-CN": "0000000000000000"})
+        puestos, corr, av, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
+                                                        {"zh-CN": "0000000000000000"})
         self.assertEqual((puts, corr), ([], []))
         self.assertIn("cambió", av[0])
         # Con la huella de lo que se revisó: se corrige, y el inglés sigue intacto
-        puestos, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
-                                                    {"zh-CN": self.ye.huella(locs["zh-Hans"])})
+        puestos, corr, _, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF, nuevo, lambda *_: None,
+                                                       {"zh-CN": self.ye.huella(locs["zh-Hans"])})
         self.assertEqual(puts[0]["localizations"]["zh-Hans"]["title"], "如何安装 AtlasOS")
         self.assertEqual(puts[0]["localizations"]["en-US"], {"title": "Auto", "description": "auto"})
         self.assertEqual(corr, ["zh-CN"])
@@ -777,7 +797,7 @@ class TestEdicionYouTube(ConRed):
         self.rutas["/videos?"] = lambda u, c, d, m: (puts.append(1) or resp(200, {})) if m == "PUT" else self._video(locs)
         conf = json.loads(json.dumps(CONF))
         conf["idiomas"]["es"] = {"nombre": "Español", "modo": "titulos", "yt": "es-ES"}
-        _, corr, _ = self.ye.publicar_titulos("t", "abcdefghijk", conf, {"es": {"titulo": "Otro", "descripcion": ""}},
+        _, corr, _, _ = self.ye.publicar_titulos("t", "abcdefghijk", conf, {"es": {"titulo": "Otro", "descripcion": ""}},
                                               lambda *_: None, {"es": self.ye.huella(locs["es-ES"])})
         self.assertEqual((puts, corr), ([], []))
 
@@ -794,7 +814,7 @@ class TestEdicionYouTube(ConRed):
 
     def test_sin_idioma_por_defecto_no_escribe(self):
         self.rutas["/videos?"] = self._video({}, default="")
-        puestos, _, avisos = self.ye.publicar_titulos("t", "abcdefghijk", CONF,
+        puestos, _, avisos, _ = self.ye.publicar_titulos("t", "abcdefghijk", CONF,
                                                       {"fr": {"titulo": "T", "descripcion": ""}}, lambda *_: None)
         self.assertEqual(puestos, [])
         self.assertIn("idioma del título", avisos[0])
@@ -891,8 +911,8 @@ class TestRevisarTraducciones(ConRed):
             if "<actual_titulo>\nBuen" in texto:
                 return gemini({"errores": []})
             if "<actual_titulo>" in texto:
-                return gemini({"errores": ["«Atlas Manager» traducido"], "titulo": "Install AtlasOS with Atlas Manager",
-                               "descripcion": "Guide https://x.y/z"})
+                return gemini({"errores": [{"cita": "Atlas Director", "motivo": "«Atlas Manager» traducido"}],
+                               "titulo": "Install AtlasOS with Atlas Manager", "descripcion": "Guide https://x.y/z"})
             return gemini({"titulo": "Fresh title", "descripcion": "New https://x.y/z"})
         self.rutas["generativelanguage"] = g
         es_t, es_d = "Instalar AtlasOS con Atlas Manager", "Guía https://x.y/z"
@@ -940,3 +960,433 @@ class TestRehacer(ConRed):
         self.assertNotIn("rehaciendo", x)
         self.assertIn("no es un robot", avisos[-1])
         self.assertIn("sigue igual", avisos[-1])
+
+
+
+class TestAuditoria3(ConRed):
+    """Lo que encontró Gemini en la auditoría de 9225423."""
+
+    def test_revisar_con_traduccion_rota_y_gemini_caido_no_lanza(self):
+        self.rutas["generativelanguage"] = resp(503)
+        r = traducir.revisar(CONF, "fr", "Instalar AtlasOS", "Guía https://x.y/z", {"title": "Instalar AtlasOS",
+                                                                                     "description": "x"},
+                             lambda *_: None)
+        self.assertIsNone(r)
+
+    def test_segunda_pasada_justo_en_el_tope_no_da_fallo_falso(self):
+        d = tempfile.mkdtemp()
+        veces = {}                                              # 40 frases: tope 2. Fallan 2 en la 1.ª pasada;
+                                                                # en la 2.ª, la 3 sigue fallando y la 7 sale
+
+        def tts(t, v, r):
+            veces[t] = veces.get(t, 0) + 1
+            if t == "frase 3" or (t == "frase 7" and veces[t] <= 3):
+                raise RuntimeError("ConnectionClosedBeforeAudio")
+            with open(r, "wb") as f:
+                f.write(b"x" * 500)
+        doblar.TTS = tts
+        try:
+            with mock.patch("time.sleep", lambda s: None):
+                rutas = doblar.sintetizar([f"frase {k}" for k in range(40)], "x", d, simultaneas=1,
+                                          registro=lambda *_: None)
+        finally:
+            doblar.TTS = None
+        self.assertIsNone(rutas[3])                             # la que sigue fallando: silencio, no FalloDoblaje
+        self.assertEqual(sum(1 for r in rutas if r), 39)
+
+    def _publicar(self, x, hecho, ok_tg, conf=CONF):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"videos": {"abcdefghijk": x}}, ruta)
+        sal = os.path.join(d, "trabajo", "salida", "abcdefghijk")
+        os.makedirs(sal)
+        with open(os.path.join(sal, "publicar.json"), "w") as f:
+            json.dump({"id": "abcdefghijk", "titulo": "T", "idiomas": ["fr"], "completos": ["fr"]}, f)
+        from idiomas import youtube_edicion
+        with mock.patch.object(youtube_edicion, "publicar", lambda *a, **k: (hecho, [])), \
+                mock.patch.object(entregar, "enviar", lambda *a, **k: ok_tg):
+            principal.publicar(conf, ruta, "abcdefghijk", os.path.join(d, "trabajo"), registro=lambda *_: None)
+        return principal.cargar(ruta)["videos"]["abcdefghijk"]
+
+    def test_publicar_sin_youtube_y_con_telegram_caido(self):
+        conf = json.loads(json.dumps(CONF))
+        conf["publicar_en_youtube"] = False                     # (antes: KeyError 'espanol')
+        x = self._publicar({"estado": "preparado", "intentos": 1}, None, True, conf)
+        self.assertEqual(x["estado"], "hecho")
+        vacio = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": []}
+        # Rehaciendo un vídeo ya hecho y Telegram cae: se queda hecho
+        x = self._publicar({"estado": "preparado", "intentos": 1, "rehaciendo": True}, vacio, False)
+        self.assertEqual(x["estado"], "hecho")
+        self.assertNotIn("rehaciendo", x)
+        # Subido bien a YouTube y Telegram cae: hecho (no se repite todo en 1 h)
+        x = self._publicar({"estado": "preparado", "intentos": 1}, dict(vacio, titulos=["fr"]), False)
+        self.assertEqual(x["estado"], "hecho")
+        self.assertIn("Telegram", x["error"])
+        # Nada subido y Telegram cae: espera
+        x = self._publicar({"estado": "preparado", "intentos": 1}, vacio, False)
+        self.assertEqual(x["estado"], "esperando")
+
+    def test_espanol_rechaza_desplazadas_y_traducidas_y_parte_tandas(self):
+        fs = [{"id": k, "ini": k, "fin": k + 1, "texto": f"esta es la frase número {k} que dice juan en el vídeo"}
+              for k in range(1, 21)]
+        fs[4]["texto"] = "ahora vamos a instalar el programa desde cero"
+        tandas = []
+
+        def g(url, cab, datos, metodo):
+            texto = json.loads(datos)["messages"][1]["content"]
+            ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+            tandas.append(len(ids))
+            if len(ids) > 10:
+                return gemini({"frases": []})                   # (vacía: antes se aceptaba)
+            out = []
+            for i in ids:
+                if i == 5:
+                    t = "now we are going to install the program from zero"     # traducida al inglés
+                elif i == 6:
+                    t = "Ahora vamos a instalar el programa desde cero."       # la 5, desplazada a la 6
+                else:
+                    t = f"Esta es la frase número {i} que dice Juan en el vídeo."
+                out.append({"id": i, "texto": t})
+            return gemini({"frases": out})
+        self.rutas["generativelanguage"] = g
+        out = traducir.corregir_espanol(CONF, fs, lambda *_: None)
+        self.assertEqual(tandas[0], 20)
+        self.assertIn(10, tandas)                               # se partió en dos
+        self.assertEqual(out[4]["texto"], fs[4]["texto"])       # la traducida, fuera
+        self.assertEqual(out[5]["texto"], fs[5]["texto"])       # la desplazada, fuera
+        self.assertEqual(out[0]["texto"], "Esta es la frase número 1 que dice Juan en el vídeo.")
+
+    def test_revisor_sin_cita_real_no_cambia_nada(self):
+        es_t, es_d = "Instalar AtlasOS con Atlas Manager", "Guía https://x.y/z"
+        actual = {"title": "Install AtlasOS with Atlas Manager", "description": "Guide https://x.y/z"}
+        self.rutas["generativelanguage"] = gemini({"errores": [{"cita": "frase que no está", "motivo": "x"}],
+                                                   "titulo": "Otro título", "descripcion": "Guide https://x.y/z"})
+        self.assertIsNone(traducir.revisar(CONF, "en", es_t, es_d, actual, lambda *_: None))
+        self.rutas["generativelanguage"] = gemini({"errores": [{"cita": "with ATLAS manager", "motivo": "y"}],
+                                                   "titulo": "Install AtlasOS using Atlas Manager",
+                                                   "descripcion": "Guide https://x.y/z"})
+        r = traducir.revisar(CONF, "en", es_t, es_d, actual, lambda *_: None)
+        self.assertEqual(r["titulo"], "Install AtlasOS using Atlas Manager")
+        self.assertIn("with ATLAS manager", r["errores"][0])
+
+    def test_un_idioma_ya_corregido_no_se_revisa_otra_vez(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"videos": {"abcdefghijk": {"estado": "hecho", "intentos": 1, "en_youtube": {
+            "espanol": ["es"], "corregidos": ["en"]}}}}, ruta)
+        v = video(descripcion="Guía https://x.y/z")
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        self.rutas["/videos?part=snippet,status,localizations"] = resp(200, {"items": [{"id": v["id"], "snippet": {
+            "channelId": CONF["canal_id"]}, "status": {"privacyStatus": "public"},
+            "localizations": {"en": {"title": "PS5 trick", "description": "Guide https://x.y/z"}}}]})
+        self.rutas["generativelanguage"] = gemini({"errores": []})
+        env = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c", "YT_PROXY": ""}
+        with mock.patch.dict(os.environ, env), mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(principal, "_guardar_ya", principal.guardar), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("solo títulos: sin bajar audio")):
+            ok = principal.procesar(CONF, ruta, v["id"], os.path.join(d, "t"), ["en"], a_mano=True,
+                                    registro=lambda *_: None)
+        self.assertTrue(ok)                                     # (sin proxy: solo títulos no lo necesita)
+        self.assertFalse([u for u, _ in self.pedidos if "generativelanguage" in u])   # ni una revisión
+
+    def test_idioma_tecnico_y_espanol_colado_y_hashtags(self):
+        orig = "Cómo instalar GoldHEN 2.4b18 en PS5 con etaHEN y Payload Manager"
+        self.assertTrue(traducir.en_su_idioma("zh-CN", "PS5 GoldHEN 2.4b18 + etaHEN + Payload Manager 教程", orig))
+        self.assertTrue(traducir.en_su_idioma("ru", "GoldHEN 2.4b18 на PS5: etaHEN и Payload Manager", orig))
+        es = "Cómo instalar AtlasOS desde cero y mejorar tu PC ahora"
+        self.assertFalse(traducir.en_su_idioma("id", es.replace("tu PC", "PC kamu"), es))
+        self.assertFalse(traducir.en_su_idioma("fr", es + " 🚀", es))
+        self.assertTrue(traducir.en_su_idioma("id", "Cara install AtlasOS dari nol untuk para pengguna PC", es))
+        self.assertEqual(traducir._hashtags("Paso #1 y #PS5 #Cacharrear\n#PS5教程 https://x.y/#ancla"),
+                         ["#Cacharrear", "#PS5"])
+
+    def test_cuota_agotada_corta_y_comparacion_tolerante(self):
+        from idiomas import youtube_edicion as ye
+        d = tempfile.mkdtemp()
+        for c in ("fr", "hi", "zh-CN"):
+            open(os.path.join(d, f"subtitulos_{c}.srt"), "w").write("1\n00:00:00,000 --> 00:00:01,000\nx\n")
+        posts = []
+        self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": "https://www.googleapis.com/auth/youtube.force-ssl"})
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": "abcdefghijk", "snippet": {
+            "channelId": CONF["canal_id"], "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "public"}}]})
+
+        def cap(url, cab, datos, metodo):
+            if metodo == "POST":
+                posts.append(1)
+                return resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}})
+            return resp(200, {"items": []})
+        self.rutas["/captions?"] = cap
+        with mock.patch.dict(os.environ, {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_IDIOMAS": "e"}):
+            hecho, avisos = ye.publicar(CONF, "abcdefghijk", d, ["fr", "hi", "zh-CN"], lambda *_: None)
+        self.assertEqual(len(posts), 1)                         # ni una más sabiendo que fallan
+        self.assertTrue(any("Cuota" in a for a in avisos))
+        # La respuesta del PUT con \r\n, espacios y la clave normalizada: no es «cambiaron traducciones»
+        antes = {"zh-CN": {"title": "标题", "description": "a\nb"}}
+
+        def v(url, cab, datos, metodo):
+            if metodo == "PUT":
+                return resp(200, {"localizations": {"zh-Hans": {"title": "标题 ", "description": "a\r\nb"},
+                                                    "fr": {"title": "Titre", "description": "D\r\n"}}})
+            return resp(200, {"items": [{"id": "abcdefghijk", "snippet": {"channelId": CONF["canal_id"],
+                                         "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "public"},
+                                         "localizations": antes}]})
+        self.rutas["/videos?"] = v
+        puestos, _, avisos, ya = ye.publicar_titulos("t", "abcdefghijk", CONF, {"fr": {"titulo": "Titre",
+                                                                                     "descripcion": "D"}})
+        self.assertEqual((puestos, avisos), (["fr"], []))
+
+    def test_rescate_con_el_espanol_si_no_se_subio(self):
+        d = tempfile.mkdtemp()
+        sal = os.path.join(d, "abcdefghijk")
+        os.makedirs(sal)
+        open(os.path.join(sal, "subtitulos_es.srt"), "w").write("1\n00:00:00,000 --> 00:00:01,000\nhola\n")
+        archivos, textos = [], []
+        with mock.patch.object(entregar, "mandar", lambda t: textos.append(t) or True), \
+                mock.patch.object(entregar, "mandar_archivo",
+                                  lambda r, p="": archivos.append(zipfile.ZipFile(r).namelist()) or True):
+            entregar.enviar({"id": "abcdefghijk", "titulo": "T", "idiomas": [], "completos": [], "espanol": True},
+                            CONF, sal, {"espanol": []})
+        self.assertIn("subtitulos_es.srt", archivos[0])
+        self.assertIn("Español", textos[0])
+
+    def test_bitrate_y_espera_por_robot(self):
+        self.assertEqual(doblar.bitrate_para(1800, CONF["audio"]), "64k")
+        self.assertEqual(doblar.bitrate_para(3700, CONF["audio"]), "48k")
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"videos": {"abcdefghijk": {"estado": "procesando", "intentos": 1}}}, ruta)
+        with mock.patch.object(entregar, "mandar", lambda t: True):
+            principal._fallo("abcdefghijk", ruta, "ERROR: Sign in to confirm you're not a bot", CONF, lambda *_: None)
+        x = principal.cargar(ruta)["videos"]["abcdefghijk"]
+        espera = principal.fecha(x["reintentar_en"]) - principal.fecha(x["actualizado"])
+        self.assertEqual(espera.total_seconds(), 6 * 3600)
+
+
+class TestModoOculto(ConRed):
+    """Un vídeo en Oculto, pedido a mano: nada de él en el estado, el registro ni GitHub."""
+
+    def test_que_vale_y_que_no(self):
+        oc, pr = video(privacidad="unlisted"), video(privacidad="private")
+        self.assertEqual(youtube.motivo_no_vale(oc, CONF), "no es público")
+        self.assertEqual(youtube.motivo_no_vale(oc, CONF, a_mano=True), "no es público")
+        self.assertEqual(youtube.motivo_no_vale(oc, CONF, a_mano=True, permitir_oculto=True), "")
+        self.assertIn("ponlo en Oculto", youtube.motivo_no_vale(pr, CONF, a_mano=True, permitir_oculto=True))
+
+    def test_leer_rechaza_oculto_por_defecto_y_privado_siempre(self):
+        from idiomas import youtube_edicion as ye
+        for priv, permitir, vale in (("unlisted", False, False), ("unlisted", True, True), ("private", True, False)):
+            self.rutas["/videos?"] = resp(200, {"items": [{"id": "abcdefghijk", "snippet": {
+                "channelId": CONF["canal_id"]}, "status": {"privacyStatus": priv}}]})
+            if vale:
+                ye.leer("t", "abcdefghijk", CONF, permitir)
+            else:
+                with self.assertRaises(ye.FalloEdicion):
+                    ye.leer("t", "abcdefghijk", CONF, permitir)
+
+    def test_mirar_no_repite_lo_preparado_en_oculto(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [principal.huella_id("abcdefghijk")],
+                           "videos": {}}, ruta)
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "subidas", lambda a, n: (CONF["canal_id"], [video()])):
+            self.assertEqual(principal.mirar(CONF, ruta, lambda *_: None), "")
+        self.assertNotIn("abcdefghijk", json.dumps(principal.cargar(ruta)))
+
+    def test_toca_enmascara_el_oculto(self):
+        from idiomas import __main__ as cli
+        d = tempfile.mkdtemp()
+        evento, salida = os.path.join(d, "ev.json"), os.path.join(d, "out")
+        json.dump({"inputs": {"modo": "procesar", "video": "https://youtu.be/oculto00001"}}, open(evento, "w"))
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": "oculto00001", "snippet": {
+            "title": "Título secreto del vídeo", "channelId": CONF["canal_id"], "liveBroadcastContent": "none"},
+            "status": {"privacyStatus": "unlisted"}, "contentDetails": {"duration": "PT10M"}}]})
+        env = {"GITHUB_EVENT_PATH": evento, "GITHUB_OUTPUT": salida, "GITHUB_ACTIONS": "true", "YT_CLIENT_ID": "a",
+               "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c"}
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), redirect_stdout(buf):
+            cli.main()
+        self.assertNotIn("oculto00001", open(salida).read())
+        self.assertIn("::add-mask::oculto00001", buf.getvalue())
+        self.assertIn("::add-mask::Título secreto del vídeo", buf.getvalue())
+        # Fuera de los ::add-mask::, ni el id ni el título
+        resto = "\n".join(x for x in buf.getvalue().splitlines() if not x.startswith("::add-mask::"))
+        self.assertNotIn("oculto00001", resto)
+        self.assertNotIn("secreto", resto)
+
+    def test_procesar_y_publicar_un_oculto(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        trabajo = os.path.join(d, "trabajo")
+        principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {}}, ruta)
+        vid, titulo = "oculto00001", "Título secreto del vídeo"
+        locs = {}
+        item = {"id": vid, "snippet": {"title": titulo, "description": "https://x.y/z", "channelId": CONF["canal_id"],
+                                       "liveBroadcastContent": "none", "publishedAt": "2026-12-20T10:00:00Z",
+                                       "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "unlisted"},
+                "contentDetails": {"duration": "PT10M"}, "localizations": locs}
+        self.rutas["oauth2"] = resp(200, {"access_token": "t"})
+        puts = []
+
+        def videos_(url, cab, datos, metodo):
+            if metodo == "PUT":
+                puts.append(json.loads(datos))
+                locs.update(json.loads(datos)["localizations"])
+                return resp(200, {"localizations": locs})
+            return resp(200, {"items": [item]})
+        self.rutas["/videos?"] = videos_
+        self.rutas["/captions?"] = lambda u, c, dat, m: resp(200, {"id": "c"}) if m == "POST" else resp(200, {"items": []})
+
+        def g(url, cab, datos, metodo):
+            m = json.loads(datos)
+            texto, sistema = m["messages"][1]["content"], m["messages"][0]["content"]
+            if "proofread" in sistema or " for dubbing" in sistema:
+                ids = [int(x.split("]")[0]) for x in texto.split("[")[1:]]
+                destino = sistema.split(" into ", 1)[1].split(" for dubbing")[0] if " for dubbing" in sistema else ""
+                t = ("一二三四五" if "Chinese" in destino else "एक दो तीन चार" if "Hindi" in destino else "раз два три"
+                     if "Russian" in destino else "un deux trois" if destino else None)
+                return gemini({"frases": [{"id": i, "texto": t or f"Frase número {i - 1} del vídeo con bastantes "
+                                                                   "palabras."} for i in ids]})
+            c = __import__("re").search(r"\(([\w-]+)\)\n", texto).group(1)
+            esc = {"zh-CN": " 中文标题", "hi": " हिंदी शीर्षक", "ar": " عنوان", "ru": " Заголовок"}
+            return gemini({"titulo": "Title " + c + esc.get(c, ""), "descripcion": "https://x.y/z"})
+        self.rutas["generativelanguage"] = g
+        textos_tg = []
+
+        def tg(u, c, dat, m):
+            if u.endswith("sendMessage"):
+                textos_tg.append(json.loads(dat)["text"])
+            return resp(200, {"ok": True})
+        self.rutas["api.telegram.org"] = tg
+
+        def doblar_falso(frases, textos, voz, wav, carpeta, conf_audio, salida, registro=print):
+            open(salida, "wb").write(b"m4a")
+            return salida, []
+        segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
+        logs = []
+        env = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c",
+               "YT_REFRESH_TOKEN_IDIOMAS": "e", "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1",
+               "YT_PROXY": "http://proxy:8888", "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "a/b",
+               "GITHUB_RUN_ID": "1", "GITHUB_ACTIONS": "true"}
+        import io
+        from contextlib import redirect_stdout
+        salida_std = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(salida_std), \
+                mock.patch.object(fuente, "bajar_audio", lambda i, c: (logs.append(f"yt-dlp {i}") or "a.m4a")), \
+                mock.patch.object(fuente, "a_wav", lambda *a: "o.wav"), \
+                mock.patch.object(fuente, "transcribir", lambda *a, **k: segs), \
+                mock.patch.object(doblar, "doblar", doblar_falso), \
+                mock.patch.object(principal, "_guardar_ya", lambda *a: self.fail("nada al estado")):
+            self.assertTrue(principal.procesar(CONF, ruta, vid, trabajo, a_mano=True, oculto=True,
+                                               registro=logs.append))
+            self.assertTrue(os.path.exists(os.path.join(trabajo, "salida", "_oculto", "publicar.json")))
+            self.assertFalse(os.path.exists(os.path.join(trabajo, "salida", vid)))
+            self.assertTrue(principal.publicar(CONF, ruta, vid, trabajo, registro=logs.append, oculto=True))
+            huella = principal.huella_id(vid)
+        self.assertNotEqual(huella, principal.huella_id(vid))   # (con clave: sin YT_CLIENT_SECRET sale otra)
+        e = principal.cargar(ruta)
+        self.assertEqual(e["videos"], {})
+        self.assertEqual(e["vistos"], [huella])
+        std = salida_std.getvalue()
+        self.assertIn(f"::add-mask::{vid}", std)
+        resto = "\n".join(x for x in std.splitlines() if not x.startswith("::add-mask::"))
+        self.assertNotIn(vid, resto)
+        self.assertNotIn("secreto", resto)
+        self.assertNotIn(vid, json.dumps(e))
+        registro = "\n".join(str(x) for x in logs if not str(x).startswith("yt-dlp "))
+        self.assertNotIn(vid, registro)
+        self.assertNotIn("secreto", registro)
+        self.assertIn("(oculto)", registro)
+        self.assertFalse(os.path.exists(os.path.join(trabajo, "salida", "_oculto")))   # borrado al acabar
+        self.assertEqual(len(puts), 1)                          # (subido aunque esté en Oculto)
+        self.assertIn(titulo, textos_tg[0])                     # al grupo privado, sí con su título
+        self.assertIn("pasarlo a Programado", textos_tg[0])
+        self.assertNotIn("actions/runs", textos_tg[0])          # sin enlace al paquete de GitHub
+
+    def test_procesar_un_oculto_que_falla_avisa_sin_estado(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"vistos": [], "videos": {}}, ruta)
+        v = video(id="oculto00001", titulo="Título secreto del vídeo", privacidad="unlisted")
+        avisos, logs = [], []
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(entregar, "mandar", avisos.append), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: (_ for _ in ()).throw(fuente.FalloFuente(
+                    "ERROR: [youtube] oculto00001: Sign in to confirm you're not a bot"))), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+            self.assertFalse(principal.procesar(CONF, ruta, v["id"], d, a_mano=True, oculto=True,
+                                                registro=logs.append))
+        self.assertEqual(principal.cargar(ruta), {"vistos": [], "videos": {}})
+        self.assertIn("Título secreto", avisos[-1])
+        self.assertIn("no es un robot", avisos[-1])
+        self.assertNotIn("oculto00001", "\n".join(logs))
+
+
+    def test_publico_que_pasa_a_oculto_a_mitad_no_se_pierde_en_silencio(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"vistos": [], "videos": {}}, ruta)
+        v = video(privacidad="unlisted")
+        avisos = []
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(entregar, "mandar", avisos.append), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("no debía seguir")), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+            self.assertFalse(principal.procesar(CONF, ruta, v["id"], d, a_mano=True, registro=lambda *_: None))
+        self.assertIn("no es público", avisos[-1])               # (pedido como público: se avisa, no se cuela)
+
+    def test_publicar_no_se_fia_del_paquete(self):
+        d = tempfile.mkdtemp()
+        sal = os.path.join(d, "salida", "abcdefghijk")
+        os.makedirs(sal)
+        json.dump({"id": "abcdefghijk", "titulo": "T", "oculto": True}, open(os.path.join(sal, "publicar.json"), "w"))
+        from idiomas import youtube_edicion
+        with mock.patch.object(youtube_edicion, "publicar", lambda *a, **k: self.fail("no debía publicar")):
+            self.assertFalse(principal.publicar(CONF, os.path.join(d, "e.json"), "abcdefghijk", d,
+                                                registro=lambda *_: None))
+
+
+class TestRevisionDeLaRevision(unittest.TestCase):
+    """Lo que vio la segunda revisión de Opus antes de subir."""
+
+    def test_espanol_sin_traducir_con_una_palabra_china_no_vale(self):
+        es = "Cómo INSTALAR AtlasOS en Windows 11 DESDE CERO con Atlas Manager"
+        for c, palabra in (("zh-CN", "教程"), ("ru", "Как"), ("hi", "कैसे"), ("ar", "كيف")):
+            self.assertFalse(traducir.en_su_idioma(c, es + " " + palabra, es), c)
+        self.assertTrue(traducir.en_su_idioma("zh-CN", "如何从零开始在 Windows 11 上安装 AtlasOS | Atlas Manager", es))
+
+    def test_hashtags_tras_puntuacion_china(self):
+        self.assertEqual(traducir._hashtags("关注我们！#PS5 #GoldHEN"), ["#GoldHEN", "#PS5"])
+        self.assertEqual(traducir._hashtags("#PS5、#GoldHEN"), ["#GoldHEN", "#PS5"])
+        self.assertEqual(traducir._hashtags("a&#39;b x/#y"), [])
+
+    def test_cita_de_dos_letras_no_cuenta(self):
+        actual = {"title": "Install AtlasOS with the manager", "description": "de la"}
+        self.assertEqual(traducir._errores_con_cita([{"cita": "de", "motivo": "x"}], actual), [])
+        self.assertEqual(len(traducir._errores_con_cita([{"cita": "the manager", "motivo": "x"}], actual)), 1)
+
+    def test_largo_solo_si_lo_demas_esta_bien(self):
+        with self.assertRaises(traducir.Larga):
+            traducir._valida("fr", {"titulo": "Titre " * 30, "descripcion": "https://x.y/z"}, "Título", "https://x.y/z")
+        try:
+            traducir._valida("fr", {"titulo": "Titre " * 30, "descripcion": "sans lien"}, "Título", "https://x.y/z")
+        except traducir.Larga:
+            self.fail("roto en otra cosa: no es «bueno pero largo»")
+        except ia.FalloIA:
+            pass
+
+    def test_portugues_de_portugal_no_es_el_de_brasil(self):
+        from idiomas import youtube_edicion as ye
+        self.assertNotEqual(ye.normal("pt-PT"), ye.normal("pt-BR"))
+        self.assertNotEqual(ye.normal("en-GB"), ye.normal("en"))
+        self.assertEqual(ye.normal("en-US"), ye.normal("en"))
+        self.assertEqual(ye.normal("pt"), ye.normal("pt-BR"))
+
+
+if __name__ == "__main__":
+    unittest.main()

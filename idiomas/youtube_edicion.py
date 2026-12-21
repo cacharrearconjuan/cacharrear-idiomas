@@ -5,21 +5,23 @@
 Blindajes (auditoría de Gemini):
 - Lista blanca: solo estas cuatro peticiones, y siempre sobre el vídeo validado (`_permitida`). Nunca borrar,
   nunca `captions.update`, nunca otra parte del vídeo (ni `snippet` ni `status`).
-- Antes de escribir: el vídeo es del canal y público.
-- El cuerpo del PUT lleva solo `id` y `localizations`, y todas las traducciones que ya había van idénticas
-  (las del doblaje automático de YouTube o las que puso Juan no se tocan nunca). Solo se añaden idiomas
-  configurados como `completo`, nunca el idioma original.
+- Antes de escribir: el vídeo es del canal y público (u oculto, solo en un pedido a mano: `permitir_oculto`).
+  Nunca privado.
+- El cuerpo del PUT lleva solo `id` y `localizations`, y todas las traducciones que ya había van idénticas, salvo
+  las que se corrigen (revisadas con errores de verdad y sin tocar en Studio desde la revisión: huella). Solo idiomas
+  de config.json, nunca el idioma original.
 - Subtítulos: si la red falla a medias, se vuelve a mirar la lista antes de reintentar (sin duplicar pistas ni
-  gastar otras 400 unidades). Nunca se sube una pista de un idioma que ya tiene subtítulos no automáticos.
+  gastar otras 400 unidades). Nunca se sube una pista de un idioma que ya tiene subtítulos no automáticos. Con la
+  cuota del día agotada, se para (no se gastan las demás llamadas sabiendo que fallan).
 
-El audio doblado y las miniaturas por idioma no tienen API: van a Telegram para subirlos a mano en Studio.
+El audio doblado no tiene API: va a Telegram para subirlo a mano en Studio.
 """
 import json
 import os
 import re
 import urllib.parse
 
-from . import red, traducir
+from . import red
 from .youtube import TOKEN
 
 API = "https://www.googleapis.com/youtube/v3"
@@ -88,11 +90,18 @@ def normal(codigo):
     c = str(codigo or "").strip().lower().replace("_", "-")
     if c.startswith("zh"):
         return "zh-hant" if any(t in c for t in ("hant", "tw", "hk", "mo")) else "zh-hans"
+    # Portugués de Portugal e inglés británico (u otro) son otros idiomas: no se revisan ni se pisan como si
+    # fueran el de Brasil o el de EE. UU.
+    if c.startswith("pt-") and c != "pt-br":
+        return c
+    if c.startswith("en-") and c != "en-us":
+        return c
     return c.split("-")[0]
 
 
-def leer(acceso, yt_id, conf):
-    """(snippet, localizations) del vídeo, solo si es del canal y público; si no, FalloEdicion."""
+def leer(acceso, yt_id, conf, permitir_oculto=False):
+    """(snippet, localizations) del vídeo, solo si es del canal y público (u oculto con `permitir_oculto`); si no,
+    FalloEdicion."""
     r = _pedir(acceso, "GET", f"{API}/videos?part=snippet,status,localizations&id={yt_id}", yt_id, timeout=30)
     if not r.ok:
         raise FalloEdicion(f"no se pudo leer el vídeo ({r.error or r.status})")
@@ -103,8 +112,9 @@ def leer(acceso, yt_id, conf):
     sn, st = v.get("snippet") or {}, v.get("status") or {}
     if sn.get("channelId") != conf["canal_id"]:
         raise FalloEdicion("el vídeo no es del canal")
-    if st.get("privacyStatus") != "public":
-        raise FalloEdicion("el vídeo no es público")
+    validos = ("public", "unlisted") if permitir_oculto else ("public",)
+    if st.get("privacyStatus") not in validos:
+        raise FalloEdicion("el vídeo no es público ni oculto" if permitir_oculto else "el vídeo no es público")
     return sn, dict(v.get("localizations") or {})
 
 
@@ -115,17 +125,25 @@ def huella(d):
     return hashlib.sha256(t.encode("utf-8")).hexdigest()[:16]
 
 
-def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print, corregir=None):
+def _igual(a, b):
+    """¿La misma traducción? (YouTube puede devolver \r\n o espacios al final)."""
+    def n(d):
+        d = d or {}
+        return tuple(str(d.get(k) or "").replace("\r\n", "\n").strip() for k in ("title", "description"))
+    return n(a) == n(b)
+
+
+def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print, corregir=None, permitir_oculto=False):
     """Títulos y descripciones de `metadatos` ({idioma: {titulo, descripcion}}): añade los que faltan y sustituye
     solo los de `corregir` ({idioma: huella de lo que había}) si siguen exactamente como se revisaron. Nunca toca el
-    idioma original ni ningún idioma que no esté en config.json. Devuelve ([añadidos o ya puestos], [corregidos],
-    [avisos])."""
+    idioma original ni ningún idioma que no esté en config.json. Devuelve ([añadidos ahora], [corregidos], [avisos],
+    [los que ya estaban y no se tocan])."""
     corregir = corregir or {}
-    sn, antes = leer(acceso, yt_id, conf)
+    sn, antes = leer(acceso, yt_id, conf, permitir_oculto)
     original = normal(sn.get("defaultLanguage"))
     if not sn.get("defaultLanguage"):
         return [], [], ["el vídeo no tiene idioma del título puesto: en Studio → Detalles → Idioma del título y la "
-                        "descripción → Español (España), y pídelo otra vez a mano (títulos sin subir)"]
+                        "descripción → Español (España), y pídelo otra vez a mano (títulos sin subir)"], []
     por_normal = {normal(k): k for k in antes}
     nuevos, sustituir, ya_estaban, avisos = {}, {}, [], []
     for c, m in metadatos.items():
@@ -154,7 +172,7 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print, corregir=No
         else:
             nuevos[yt] = (c, {"title": t, "description": d})
     if not nuevos and not sustituir:
-        return ya_estaban, [], avisos
+        return [], [], avisos, ya_estaban
     locs = dict(antes)
     for k, (_, v) in list(nuevos.items()) + list(sustituir.items()):
         locs[k] = v
@@ -174,21 +192,28 @@ def publicar_titulos(acceso, yt_id, conf, metadatos, registro=print, corregir=No
         except (ValueError, AttributeError, IndexError):
             pass
         raise FalloEdicion(f"YouTube no aceptó los títulos ({motivo or r.error or r.status})")
-    # Lo que dice YouTube que ha quedado: la respuesta del PUT (volver a leer justo después a veces da lo de antes)
+    # Lo que dice YouTube que ha quedado: la respuesta del PUT (volver a leer justo después a veces da lo de antes).
+    # Si la respuesta no lo trae, se vuelve a leer pasados 2 s (nunca se da por bueno a ciegas)
     try:
         despues = dict((r.json() or {}).get("localizations") or {})
     except ValueError:
         despues = {}
     if not despues:
-        despues = locs
-    cambiadas = [k for k in antes if k not in sustituir and despues.get(k) != antes[k]]
+        import time
+        time.sleep(2)
+        _, despues = leer(acceso, yt_id, conf, permitir_oculto)
+    despues_n = {normal(k): v for k, v in despues.items()}
+
+    def queda(k):                               # (por su clave o por la normalizada: «zh-CN» ↔ «zh-Hans»)
+        return despues[k] if k in despues else despues_n.get(normal(k))
+    cambiadas = [k for k in antes if k not in sustituir and not _igual(queda(k), antes[k])]
     if cambiadas:                               # (no debería pasar nunca: avisar fuerte)
         avisos.append(f"OJO: tras subir, cambiaron traducciones que no debían ({', '.join(cambiadas)}). Revísalo")
-    puestos = [c for k, (c, v) in nuevos.items() if despues.get(k) == v]
-    corregidos = [c for k, (c, v) in sustituir.items() if despues.get(k) == v]
+    puestos = [c for k, (c, v) in nuevos.items() if _igual(queda(k), v)]
+    corregidos = [c for k, (c, v) in sustituir.items() if _igual(queda(k), v)]
     registro(f"[youtube] títulos y descripciones nuevos: {', '.join(puestos) or 'ninguno'}; corregidos: "
              f"{', '.join(corregidos) or 'ninguno'}")
-    return ya_estaban + puestos, corregidos, avisos
+    return puestos, corregidos, avisos, ya_estaban
 
 
 def _pistas(acceso, yt_id):
@@ -205,13 +230,18 @@ def _tiene(pistas, yt):
 
 def publicar_subtitulo(acceso, yt_id, yt, ruta_srt, pistas=None, registro=print):
     """Sube un .srt como pista de `yt` (si no la hay ya). True si la pista está (subida ahora o de antes)."""
+    if not str(yt or "").strip():
+        raise FalloEdicion("pista sin idioma")
     pistas = _pistas(acceso, yt_id) if pistas is None else pistas
     if _tiene(pistas, yt):
         return True
     with open(ruta_srt, "rb") as f:
         srt = f.read()
     limite = "----idiomas" + os.urandom(12).hex()
-    meta = json.dumps({"snippet": {"videoId": yt_id, "language": yt, "name": "", "isDraft": False}}).encode()
+    snippet = {"videoId": yt_id, "language": yt, "name": "", "isDraft": False}
+    if snippet["videoId"] != yt_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", yt_id or ""):
+        raise FalloEdicion("la pista no es de este vídeo")
+    meta = json.dumps({"snippet": snippet}).encode()
     cuerpo = (f"--{limite}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode() + meta
               + f"\r\n--{limite}\r\nContent-Type: application/octet-stream\r\n\r\n".encode() + srt
               + f"\r\n--{limite}--\r\n".encode())
@@ -234,17 +264,26 @@ def publicar_subtitulo(acceso, yt_id, yt, ruta_srt, pistas=None, registro=print)
     return False
 
 
-def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corregir=None, espanol=False):
+CUOTA = "Cuota diaria de YouTube agotada: lo que falta se queda sin subir (pídelo a mano mañana)"
+
+
+def _sin_cuota(ex):
+    return "quotaExceeded" in str(ex) or "dailyLimitExceeded" in str(ex)
+
+
+def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corregir=None, espanol=False,
+             permitir_oculto=False):
     """1.º los subtítulos en español revisados (si el vídeo no tiene ya unos manuales en español); 2.º títulos y
     descripciones de `idiomas` (nuevos o corregidos); 3.º subtítulos de `completos`. Devuelve ({"espanol": [...],
-    "titulos": [...], "corregidos": [...], "subtitulos": [...]}, [avisos]). Nunca lanza: lo que falla va a avisos."""
-    hecho = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": []}
+    "titulos": [nuevos], "corregidos": [...], "subtitulos": [...], "ya_estaban": [...]}, [avisos]). Nunca lanza: lo
+    que falla va a avisos. Con la cuota del día agotada, para ahí."""
+    hecho = {"espanol": [], "titulos": [], "corregidos": [], "subtitulos": [], "ya_estaban": []}
     avisos = []
     idiomas = list(idiomas or completos)
     nombres = {c: x.get("nombre", c) for c, x in conf["idiomas"].items()}
     try:
         acceso = token_acceso()
-        sn, _ = leer(acceso, yt_id, conf)          # (público y del canal antes de cada escritura)
+        sn, _ = leer(acceso, yt_id, conf, permitir_oculto)   # (público y del canal antes de cada escritura)
         pistas = _pistas(acceso, yt_id)
         srt_es = os.path.join(salida, "subtitulos_es.srt")
         if espanol and os.path.exists(srt_es):
@@ -253,6 +292,8 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
                 if publicar_subtitulo(acceso, yt_id, es, srt_es, pistas, registro):
                     hecho["espanol"].append("es")
             except FalloEdicion as ex:
+                if _sin_cuota(ex):
+                    return hecho, avisos + [CUOTA]
                 avisos.append(f"Español: subtítulos revisados sin subir ({red.sin_urls(ex)[:100]})")
         ruta = os.path.join(salida, "titulos_y_descripciones.json")
         meta = {}
@@ -262,11 +303,14 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
         for c in idiomas:                           # (sin texto nuevo porque ya lo tenía: también se cuenta)
             meta.setdefault(c, {})
         try:
-            hecho["titulos"], hecho["corregidos"], av = publicar_titulos(acceso, yt_id, conf, meta, registro, corregir)
+            hecho["titulos"], hecho["corregidos"], av, hecho["ya_estaban"] = publicar_titulos(
+                acceso, yt_id, conf, meta, registro, corregir, permitir_oculto)
             avisos += av
         except FalloEdicion as ex:
+            if _sin_cuota(ex):
+                return hecho, avisos + [CUOTA]
             avisos.append(f"Títulos y descripciones sin subir: {red.sin_urls(ex)[:120]}")
-        leer(acceso, yt_id, conf)
+        leer(acceso, yt_id, conf, permitir_oculto)
         for c in completos:
             srt = os.path.join(salida, f"subtitulos_{c}.srt")
             if not os.path.exists(srt):
@@ -275,6 +319,9 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
                 if publicar_subtitulo(acceso, yt_id, conf["idiomas"][c].get("yt") or c, srt, pistas, registro):
                     hecho["subtitulos"].append(c)
             except FalloEdicion as ex:
+                if _sin_cuota(ex):
+                    avisos.append(CUOTA)
+                    break
                 avisos.append(f"{nombres[c]}: subtítulos sin subir ({red.sin_urls(ex)[:100]})")
         registro(f"[youtube] español: {'sí' if hecho['espanol'] else 'no'}; subtítulos: "
                  f"{', '.join(hecho['subtitulos']) or 'ninguno'}")

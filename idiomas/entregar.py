@@ -1,6 +1,6 @@
-"""El paquete para YouTube Studio → Idiomas: textos, .srt y audios doblados, en un ZIP, y su envío al
-grupo de Telegram con el bot de órdenes (TELEGRAM_ORDENES_TOKEN) SOLO enviando: aquí nunca se leen mensajes
-(getUpdates), que los lee directo-a-shorts y dos lectores se quitan los mensajes."""
+"""El paquete para YouTube Studio → Idiomas (textos, .srt y audios doblados) y su envío al grupo de Telegram con
+el bot de órdenes (TELEGRAM_ORDENES_TOKEN) SOLO enviando: aquí nunca se leen mensajes (getUpdates), que los lee
+directo-a-shorts y dos lectores se quitan los mensajes."""
 import json
 import os
 import time
@@ -39,23 +39,11 @@ def leeme(v, metadatos, conf, doblados, avisos=()):
 
 
 def empaquetar(carpeta, v, metadatos, conf, doblados, avisos=()):
-    """Escribe los textos en `carpeta` y devuelve (zip completo, zip sin audios, [audios])."""
+    """Escribe en `carpeta` el LEEME y los títulos y descripciones (lo demás, .srt y audios, ya está ahí)."""
     with open(os.path.join(carpeta, "LEEME_SUBIR.txt"), "w", encoding="utf-8") as f:
         f.write(leeme(v, metadatos, conf, doblados, avisos))
     with open(os.path.join(carpeta, "titulos_y_descripciones.json"), "w", encoding="utf-8") as f:
         json.dump(metadatos, f, ensure_ascii=False, indent=1)
-    nombres = sorted(x for x in os.listdir(carpeta) if x.endswith((".txt", ".json", ".srt", ".m4a")))
-    audios = [os.path.join(carpeta, x) for x in nombres if x.endswith(".m4a")]
-    base = os.path.dirname(carpeta.rstrip("/"))
-    completo = os.path.join(base, f"idiomas_{v['id']}.zip")
-    textos = os.path.join(base, f"idiomas_{v['id']}_textos.zip")
-    for ruta, solo_textos in ((completo, False), (textos, True)):
-        with zipfile.ZipFile(ruta, "w", zipfile.ZIP_DEFLATED) as z:
-            for x in nombres:
-                if solo_textos and x.endswith(".m4a"):
-                    continue
-                z.write(os.path.join(carpeta, x), x)
-    return completo, textos, audios
 
 
 def _con_reintentos(hacer, intentos=3):
@@ -124,16 +112,17 @@ def mandar_archivo(ruta, pie=""):
     return r.ok
 
 
-def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
+def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=False):
     """A Telegram, lo mínimo: qué se ha subido solo a YouTube y lo que falta a mano (el audio doblado, que no tiene
-    API): cada audio aparte y, solo si algo no se pudo subir solo, un ZIP pequeño con eso."""
+    API): cada audio aparte y, solo si algo no se pudo subir solo, un ZIP pequeño con eso. `oculto`: vídeo en
+    Oculto (sin paquete en GitHub; recuerda pasarlo a Programado)."""
     nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
     studio = f"https://studio.youtube.com/video/{info['id']}/translations"
     tope = float(conf.get("telegram_max_mb", 48)) * 1024 * 1024
     audios = [c for c in info.get("doblados") or [] if os.path.exists(os.path.join(salida, f"audio_{c}.m4a"))]
     completos = info.get("completos") or []
     lineas = [f"🌍 🔧 Idiomas de «{info['titulo']}»"]
-    if enlace_artefacto:                            # (lo primero: si algún archivo no llega, está ahí)
+    if enlace_artefacto and not oculto:             # (lo primero: si algún archivo no llega, está ahí)
         lineas.append(f"Todo el paquete (7 días): {enlace_artefacto}")
     if any(hecho.get(k) for k in ("espanol", "titulos", "corregidos", "subtitulos")):
         lineas += ["", "✅ Ya en YouTube, solo:"]
@@ -148,7 +137,11 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
     # Texto que no se pudo subir solo: va en el ZIP para hacerlo a mano
     sin_sub = [c for c in completos if c not in (hecho.get("subtitulos") or [])
                and os.path.exists(os.path.join(salida, f"subtitulos_{c}.srt"))]
+    es_sin_subir = bool(info.get("espanol") and not hecho.get("espanol")
+                        and os.path.exists(os.path.join(salida, "subtitulos_es.srt")))
     a_mano = []
+    if es_sin_subir:
+        a_mano.append("  · Español: Subtítulos → «Añadir» → subtitulos_es.srt (revisados) → Publicar")
     for c in completos:
         partes = []
         if c in audios:
@@ -156,23 +149,26 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
         if c in sin_sub:
             partes.append(f"Subtítulos → subtitulos_{c}.srt")
         if partes:
-            ya = c in (hecho.get("titulos") or []) or c in (hecho.get("subtitulos") or [])
+            ya = any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "subtitulos", "ya_estaban"))
             entrar = "ábrelo (ya está en la lista)" if ya else "«Añadir idioma»"
             a_mano.append(f"  · {nombres[c]}: {entrar} → " + " · ".join(partes) + " → Publicar")
     if a_mano:
         lineas += ["", f"👉 Te toca en Studio → Idiomas: {studio}"] + a_mano
     else:
         lineas += ["", "Nada que subir a mano."]
+    if oculto:
+        lineas.append("🔒 Vídeo en Oculto: cuando subas los audios en Studio, ya puedes pasarlo a Programado.")
     if avisos:
         lineas += [""] + [f"⚠️ {a}" for a in avisos]
     ok = mandar("\n".join(lineas))
     # El ZIP pequeño, solo si hizo falta: los .srt y el LEEME con los títulos que no se pudieron subir solos
-    archivos = [f"subtitulos_{c}.srt" for c in sin_sub]
-    if [c for c in info.get("idiomas") or [] if c not in (hecho.get("titulos") or [])
-            and c not in (hecho.get("corregidos") or [])]:
+    archivos = [f"subtitulos_{c}.srt" for c in sin_sub] + (["subtitulos_es.srt"] if es_sin_subir else [])
+    if [c for c in info.get("idiomas") or []
+            if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]:
         archivos += [x for x in ("LEEME_SUBIR.txt",) if os.path.exists(os.path.join(salida, x))]
     if archivos:
-        zipr = os.path.join(os.path.dirname(salida.rstrip("/")), f"a_mano_{info['id']}.zip")
+        # (de un vídeo oculto, ni en el nombre del archivo: un fallo al mandarlo lo escribe en el registro)
+        zipr = os.path.join(os.path.dirname(salida.rstrip("/")), f"a_mano_{'oculto' if oculto else info['id']}.zip")
         with zipfile.ZipFile(zipr, "w", zipfile.ZIP_DEFLATED) as z:
             for x in archivos:
                 z.write(os.path.join(salida, x), x)
@@ -182,5 +178,7 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=()):
         if os.path.getsize(a) <= tope:
             ok &= mandar_archivo(a, f"Audio {nombres[c]}")
         else:
-            mandar(f"⚠️ audio_{c}.m4a pesa más de {tope / 1048576:.0f} MB: bájalo del enlace de GitHub.")
+            mandar(f"⚠️ audio_{c}.m4a pesa más de {tope / 1048576:.0f} MB: "
+                   + ("no cabe en Telegram (vídeo oculto: no hay copia en GitHub)." if oculto
+                      else "bájalo del enlace de GitHub."))
     return ok
