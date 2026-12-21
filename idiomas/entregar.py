@@ -167,24 +167,54 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
     if avisos:
         lineas += [""] + [f"⚠️ {a}" for a in avisos]
     ok = mandar("\n".join(lineas))
-    # El ZIP pequeño, solo si hizo falta: los .srt y el LEEME con los títulos que no se pudieron subir solos
-    archivos = [f"subtitulos_{c}.srt" for c in sin_sub] + (["subtitulos_es.srt"] if es_sin_subir else [])
-    if [c for c in info.get("idiomas") or []
-            if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]:
-        archivos += [x for x in ("LEEME_SUBIR.txt",) if os.path.exists(os.path.join(salida, x))]
-    if archivos:
-        # (de un vídeo oculto, ni en el nombre del archivo: un fallo al mandarlo lo escribe en el registro)
-        zipr = os.path.join(os.path.dirname(salida.rstrip("/")), f"a_mano_{'oculto' if oculto else info['id']}.zip")
-        with zipfile.ZipFile(zipr, "w", zipfile.ZIP_DEFLATED) as z:
-            for x in archivos:
-                z.write(os.path.join(salida, x), x)
-        ok &= mandar_archivo(zipr, "Lo que no se pudo subir solo a YouTube")
-    for c in audios:
-        a = os.path.join(salida, f"audio_{c}.m4a")
-        if os.path.getsize(a) <= tope:
-            ok &= mandar_archivo(a, f"Audio {nombres[c]}")
-        else:
-            mandar(f"⚠️ audio_{c}.m4a pesa más de {tope / 1048576:.0f} MB: "
+    # Un solo ZIP (o varios de ≤ 48 MB si no cabe): los audios doblados + el texto (.srt o LEEME) que no se pudo
+    # subir solo
+    sin_titulo = [c for c in info.get("idiomas") or []
+                  if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]
+    ruta_meta = os.path.join(salida, "titulos_y_descripciones.json")
+    if os.path.exists(ruta_meta):
+        try:
+            with open(ruta_meta, encoding="utf-8") as f:
+                meta_generada = json.load(f) or {}
+        except (OSError, ValueError):
+            meta_generada = {}
+        falta_leeme = any(c in meta_generada for c in sin_titulo)
+    else:
+        falta_leeme = bool(sin_titulo)
+    archivos = [f"audio_{c}.m4a" for c in audios]
+    archivos += [f"subtitulos_{c}.srt" for c in sin_sub] + (["subtitulos_es.srt"] if es_sin_subir else [])
+    if falta_leeme and os.path.exists(os.path.join(salida, "LEEME_SUBIR.txt")):
+        archivos.append("LEEME_SUBIR.txt")
+    # En el mínimo de ZIPs que quepan en `tope` (los .m4a ya van comprimidos: ZIP_STORED)
+    limite_zip = max(1024 * 1024, int(tope) - 512 * 1024)
+    lotes, actual, tam_actual = [], [], 0
+    for x in archivos:
+        tam = os.path.getsize(os.path.join(salida, x))
+        if tam > limite_zip:
+            mandar(f"⚠️ {x} pesa más de {tope / 1048576:.0f} MB: "
                    + ("no cabe en Telegram (vídeo oculto: no hay copia en GitHub)." if oculto
                       else "bájalo del enlace de GitHub."))
+            continue
+        if actual and tam_actual + tam > limite_zip:
+            lotes.append(actual)
+            actual, tam_actual = [], 0
+        actual.append(x)
+        tam_actual += tam
+    if actual:
+        lotes.append(actual)
+    base_dir = os.path.dirname(salida.rstrip("/\\"))
+    etiqueta = "oculto" if oculto else info["id"]   # (de un oculto, ni en el nombre del archivo)
+    for idx, lote in enumerate(lotes, 1):
+        sufijo = f"_{idx}" if len(lotes) > 1 else ""
+        zipr = os.path.join(base_dir, f"paquete_{etiqueta}{sufijo}.zip")
+        try:
+            with zipfile.ZipFile(zipr, "w") as z:
+                for x in lote:
+                    comp = zipfile.ZIP_STORED if x.endswith(".m4a") else zipfile.ZIP_DEFLATED
+                    z.write(os.path.join(salida, x), x, compress_type=comp)
+            pie = "Audios y archivos para subir a mano en Studio" + (f" ({idx}/{len(lotes)})" if len(lotes) > 1 else "")
+            ok &= mandar_archivo(zipr, pie)
+        finally:
+            if os.path.exists(zipr):
+                os.remove(zipr)
     return ok

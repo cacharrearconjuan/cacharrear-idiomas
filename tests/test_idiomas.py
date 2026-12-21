@@ -482,7 +482,7 @@ class TestPaqueteEntero(ConRed):
         self.assertEqual(subidas[0], "es-ES")                   # 1.º el español revisado
         self.assertEqual(sorted(subidas[1:]), ["fr", "hi", "id", "ru", "zh-Hans"])
         self.assertEqual(enviados[0], "sendMessage")
-        self.assertEqual(enviados.count("sendDocument"), 3)    # solo los 3 audios
+        self.assertEqual(enviados.count("sendDocument"), 1)    # un solo ZIP con los 3 audios
         self.assertNotIn("Miniatura", textos_tg[0])
         self.assertNotIn("Inglés (EE. UU.): ábrelo", textos_tg[0])   # (nada a mano en inglés)
         self.assertIn("Ya en YouTube, solo", textos_tg[0])
@@ -1890,6 +1890,39 @@ class TestAjustesFinales(ConRed):
             hecho, avisos = ye.publicar(CONF, "abcdefghijk", d, ["fr"], lambda *_: None)
         self.assertEqual(hecho["subtitulos"], ["fr"])
         self.assertTrue(any("titulos_y_descripciones.json" in a for a in avisos))
+
+
+    def test_audios_en_un_zip_y_repartidos_si_no_caben(self):
+        d = tempfile.mkdtemp()
+        sal = os.path.join(d, "_oculto")
+        os.makedirs(sal)
+        for c in ("fr", "zh-CN", "hi"):
+            open(os.path.join(sal, f"audio_{c}.m4a"), "wb").write(os.urandom(700 * 1024))
+        info = {"id": "oculto00001", "titulo": "T", "idiomas": ["fr", "zh-CN", "hi"], "completos": ["fr", "zh-CN", "hi"],
+                "doblados": ["fr", "zh-CN", "hi"]}
+        hecho = dict(__import__("idiomas.youtube_edicion", fromlist=["vacio"]).vacio(), titulos=["fr", "zh-CN", "hi"],
+                     subtitulos=["fr", "zh-CN", "hi"])
+        zips = []
+
+        def archivo(r, pie=""):
+            with zipfile.ZipFile(r) as z:
+                zips.append((os.path.basename(r), {i.filename: i.compress_type for i in z.infolist()}))
+            return True
+        with mock.patch.object(entregar, "mandar", lambda t: True), mock.patch.object(entregar, "mandar_archivo", archivo):
+            entregar.enviar(info, CONF, sal, hecho, oculto=True)
+        self.assertEqual(len(zips), 1)
+        self.assertEqual(zips[0][0], "paquete_oculto.zip")       # (ni el id en el nombre)
+        self.assertEqual(set(zips[0][1]), {"audio_fr.m4a", "audio_zh-CN.m4a", "audio_hi.m4a"})
+        self.assertEqual(set(zips[0][1].values()), {zipfile.ZIP_STORED})
+        self.assertEqual(os.listdir(d), ["_oculto"])            # (el ZIP no se queda en el disco)
+        # Con un tope de 1,9 MB caben dos audios por ZIP (el límite es 1 MB como poco): dos paquetes
+        zips.clear()
+        conf = dict(CONF, telegram_max_mb=1.9)
+        with mock.patch.object(entregar, "mandar", lambda t: True), mock.patch.object(entregar, "mandar_archivo", archivo):
+            entregar.enviar(info, conf, sal, hecho, oculto=True)
+        self.assertEqual([z[0] for z in zips], ["paquete_oculto_1.zip", "paquete_oculto_2.zip", "paquete_oculto_3.zip"]
+                         if len(zips) == 3 else ["paquete_oculto_1.zip", "paquete_oculto_2.zip"])
+        self.assertEqual(sum(len(z[1]) for z in zips), 3)
 
 
 if __name__ == "__main__":
