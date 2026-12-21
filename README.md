@@ -45,8 +45,8 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    (nunca borrar, nunca tocar el título original, la privacidad ni otra cosa); antes de escribir, comprueba que
    el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas y
    no se pisan; no sube subtítulos de un idioma que ya los tiene.
-6. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (audio y
-   miniatura de cada idioma), con el enlace a Studio. El paquete entero queda 7 días en la ejecución de GitHub.
+6. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (el audio de
+   cada idioma doblado), con el enlace a Studio. El paquete entero queda 7 días en la ejecución de GitHub.
 
 ## Secretos (Settings → Secrets and variables → Actions)
 
