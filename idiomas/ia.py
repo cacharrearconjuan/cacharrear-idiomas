@@ -98,7 +98,14 @@ def _llamar(conf, modelo, mensajes, max_tokens):
         raise FalloIA("cupo del día agotado (429)" if cupo_diario(r.texto) or sin_cupo else "cupo del minuto (429)",
                       espera=r.cabecera("retry-after") or (m.group(1) if m else None))
     if not r.ok:
-        raise FalloIA(f"HTTP {r.status}")
+        detalle = ""
+        if _es_respaldo(conf, modelo):             # (Groq dice el porqué en el cuerpo; sin claves ni direcciones)
+            try:
+                detalle = str((r.json().get("error") or {}).get("message") or "")
+            except (ValueError, AttributeError):
+                detalle = (r.texto or "")[:200]
+            detalle = re.sub(r"\s+", " ", red.sin_urls(detalle))[:160]
+        raise FalloIA(f"HTTP {r.status}" + (f" ({detalle})" if detalle else ""))
     try:
         eleccion = r.json()["choices"][0]
         msg = eleccion["message"]
