@@ -85,11 +85,18 @@ def sin_urls(texto):
     firmas): deja solo el nombre del servidor. Para Telegram, el estado y los registros públicos."""
     t = re.sub(r"https?://([^/\s)\]]+)[^\s)\]]*", r"\1/…", str(texto))
     t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "x.x.x.x", t)
-    return IPV6.sub(lambda m: "x:x::x" if _es_ipv6(m.group(0)) else m.group(0), t)
+    def tapar(m):
+        s = m.group(0)
+        if _es_ipv6(s):
+            return "x:x::x"
+        if s.startswith(":") and not s.startswith("::") and _es_ipv6(s[1:]):   # («addr:2001:db8:…»)
+            return ":x:x::x"
+        return s
+    return IPV6.sub(tapar, t)
 
 
 # IPv6 (la de casa también puede salir así): candidatos de cifras hex y «:», que luego mira _es_ipv6
-IPV6 = re.compile(r"(?<![0-9A-Za-z.])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:])")
+IPV6 = re.compile(r"(?<![0-9A-Za-z.])[0-9A-Fa-f:]{2,40}(?![0-9A-Za-z:])")
 
 
 def _es_ipv6(t):

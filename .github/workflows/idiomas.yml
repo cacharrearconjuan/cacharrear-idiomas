@@ -82,11 +82,14 @@ jobs:
           IP=$(tailscale ip -4 omv-yt-proxy 2>/dev/null | head -1)
           if [ -z "$IP" ]; then echo "sin proxy (no aparece en la tailnet)"; exit 0; fi
           echo "::add-mask::$IP"
-          if [ "$(curl -s -o /dev/null -w '%{http_code}' -x "http://$IP:8888" --max-time 20 https://www.youtube.com/generate_204)" = "204" ]; then
-            echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; echo "proxy listo"
-          else
-            echo "el proxy no responde"
-          fi
+          # (recién entrado en Tailscale, el camino a casa tarda un poco: hasta 4 intentos)
+          for i in 1 2 3 4; do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' -x "http://$IP:8888" --max-time 20 https://www.youtube.com/generate_204)" = "204" ]; then
+              echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; echo "proxy listo"; exit 0
+            fi
+            [ "$i" = 4 ] || sleep 6
+          done
+          echo "el proxy no responde"
       - name: Instalar ffmpeg
         if: steps.toca.outputs.video != '' && env.YT_PROXY != ''
         timeout-minutes: 20
@@ -114,7 +117,8 @@ jobs:
       # ni Tailscale ven esta clave; y si procesar no dejó paquete, ni arranca. Antes de usarla: el código de este
       # paso es el del repo, sin tocar (si algo de los pasos anteriores lo hubiera cambiado, no se publica), y
       # Python en modo aislado (-I: sin PYTHONPATH ni nada del entorno que hayan podido dejar los pasos anteriores;
-      # -B y sin __pycache__: nada compilado que hayan dejado ellos)
+      # -B y sin __pycache__: nada compilado que hayan dejado ellos; -S: sin site-packages ni sus .pth, solo la
+      # biblioteca estándar)
       - name: Publicar en YouTube y avisar
         if: steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/publicar.json') != ''
         timeout-minutes: 20
@@ -132,7 +136,7 @@ jobs:
           if [ -n "$raros" ]; then
             echo "::error::El repo cambió durante el trabajo: no publico nada"; echo "$raros" | cut -c1-120; exit 1
           fi
-          python -B -I -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
+          python -B -I -S -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
             publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo
       # (De un vídeo oculto, nunca: el artefacto es público)
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)

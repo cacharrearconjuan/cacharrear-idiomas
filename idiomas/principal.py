@@ -14,7 +14,9 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import youtube_edicion, doblar, entregar, fuente, ia, red, traducir, youtube
+from . import youtube_edicion, entregar, fuente, ia, red, traducir, youtube
+# (doblar, que usa numpy, se importa solo donde hace falta: «publicar» corre con python -S, solo con la biblioteca
+#  estándar, sin site-packages)
 
 
 def cargar_conf(ruta=None):
@@ -304,7 +306,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         if x.get("estado") == "hecho":
             registro("[procesar] otro trabajo acaba de terminar este vídeo: no lo repito")
             return None
-        if x.get("estado") == "procesando" and x.get("trabajo_id") != mi_id:
+        if x.get("estado") in ("procesando", "preparado") and x.get("trabajo_id") != mi_id:
             registro("[procesar] otro trabajo ha reservado este vídeo a la vez: me retiro")
             if a_mano:
                 entregar.mandar("🌍 Este vídeo ya se está procesando en otra ronda; si querías otras opciones, "
@@ -456,6 +458,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         if not conf["idiomas"][c].get("doblar") or c not in textos:
             continue
         try:
+            from . import doblar
             _, av = doblar.doblar(frases, textos[c], conf["idiomas"][c]["voz"], wav, os.path.join(carpeta, "voz_" + c),
                                   conf["audio"], os.path.join(salida, f"audio_{c}.m4a"), registro)
             doblados.append(c)
@@ -604,11 +607,14 @@ def _proxy_responde():
     """generate_204 de YouTube por el proxy de casa (una petición: no se baja nada ni se pregunta por un vídeo)."""
     import urllib.request
     op = urllib.request.build_opener(urllib.request.ProxyHandler({"https": fuente.proxy(), "http": fuente.proxy()}))
-    try:
-        with op.open("https://www.youtube.com/generate_204", timeout=20) as r:
-            return r.status
-    except Exception as ex:  # noqa: BLE001
-        raise RuntimeError(f"el proxy no responde ({type(ex).__name__})") from None
+    for intento in range(4):                        # (recién entrado en Tailscale, el camino a casa tarda un poco)
+        try:
+            with op.open("https://www.youtube.com/generate_204", timeout=20) as r:
+                return r.status
+        except Exception as ex:  # noqa: BLE001
+            if intento == 3:
+                raise RuntimeError(f"el proxy no responde ({type(ex).__name__})") from None
+            time.sleep(10)
 
 
 def diagnostico(conf, video_id="", parte="todo"):
@@ -641,14 +647,25 @@ def diagnostico(conf, video_id="", parte="todo"):
         return "YouTube responde por el proxy de casa (204) y yt-dlp está instalado"
     ok &= _probar("Proxy de casa y yt-dlp", proxy)
     ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000) and "responde")
-    primero = (conf["ia"].get("modelos_titulos") or [""])[0]
-    if primero:                                     # (el primero de los títulos y las revisiones, solo)
-        ok &= _probar(f"Gemini (títulos: {primero})", lambda: ia.pedir(
-            conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000, modelos=[primero]) and "responde")
+    def titulos():
+        """El primero de modelos_titulos y, si está saturado, el resto de su cascada (en verde si alguno responde)."""
+        lista = list(conf["ia"].get("modelos_titulos") or [])
+        saturado = ""
+        for m in lista:
+            try:
+                ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000, modelos=[m])
+                return f"responde {m}" + (f" ({saturado})" if saturado else "")
+            except ia.FalloIA as ex:
+                if not saturado:
+                    saturado = f"{m} saturado: {str(ex)[-40:]}"
+        raise RuntimeError("ningún modelo de títulos responde (" + saturado + ")")
+    if conf["ia"].get("modelos_titulos"):
+        ok &= _probar("Gemini (títulos)", titulos)
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
         RuntimeError("falta GROQ_API_KEY")))
 
     def voces():
+        from . import doblar
         elegidas = {c: doblar.elegir_voz(x["voz"], lambda *_: None) for c, x in conf["idiomas"].items()
                     if x.get("doblar")}
         cambiadas = [f"{c}: {conf['idiomas'][c]['voz']} → {v}" for c, v in elegidas.items() if v != conf["idiomas"][c]["voz"]]

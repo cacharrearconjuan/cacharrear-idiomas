@@ -45,9 +45,10 @@ def _ytdlp(args, timeout=1800):
 
 
 def bajar_audio(yt_id, carpeta):
-    """El audio original del vídeo (solo audio, hasta 128 kbit/s) → ruta del archivo. Nunca el vídeo entero: todo
-    sale por la conexión de casa; si YouTube no da el audio aparte, falla y se reintenta más tarde."""
-    _ytdlp(["-f", "ba[abr<=128]/ba", "--no-playlist",
+    """El audio original del vídeo (solo audio, hasta 128 kbit/s) → ruta del archivo. Si YouTube no da el audio
+    aparte (SABR, PO token), el formato 18 o un 360p como mucho, y nunca más de 250 MB: todo sale por la conexión
+    de casa."""
+    _ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--max-filesize", "250M", "--no-playlist",
             "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
     hechos = [x for x in glob.glob(os.path.join(carpeta, "original.*")) if not x.endswith((".part", ".ytdl"))]
     if not hechos:

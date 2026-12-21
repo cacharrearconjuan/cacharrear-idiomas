@@ -1792,5 +1792,105 @@ class TestParcheGemini(ConRed):
         self.assertTrue(any("tanda(s) de la transcripción sin revisar" in a for a in info["avisos"]))
 
 
+
+class TestAjustesFinales(ConRed):
+    """Los 9 ajustes finales de la revisión de Gemini sobre e4f3fbd."""
+
+    def test_se_retira_si_otro_lo_dejo_preparado(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        v = video()
+        principal.guardar({"vistos": [], "videos": {v["id"]: {"estado": "esperando", "intentos": 1}}}, ruta)
+
+        def otro(e, r):
+            e["videos"][v["id"]].update(estado="preparado", trabajo_id="otro-1")
+            principal.guardar(e, r)
+        with mock.patch.object(principal, "_guardar_ya", otro), mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), mock.patch.object(entregar, "mandar", lambda t: True), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("no debía bajar")), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+            self.assertIsNone(principal.procesar(CONF, ruta, v["id"], d, a_mano=True, registro=lambda *_: None))
+
+    def test_sin_falsos_positivos_en_chino_portugues_e_ingles(self):
+        es = ("Cómo crear un USB de arranque con Rufus y Ventoy, y montar Docker con Portainer y Jellyfin en tu servidor "
+              "casero paso a paso. https://x.y/z")
+        zh = "如何使用 Rufus 和 Ventoy 制作启动盘，并在家庭服务器上用 Portainer 部署 Docker 和 Jellyfin。https://x.y/z"
+        self.assertEqual(traducir.motivo_mala("zh-CN", "如何制作启动盘", zh, "Cómo crear un USB", es), "")
+        self.assertEqual(traducir.frases_sin_traducir("Tutorial completo para configurar Proxmox.",
+                                                      "Tutorial completo para configurar Proxmox.", "pt-BR"), [])
+        self.assertTrue(traducir.frases_sin_traducir("Veja: Dale like y suscríbete al canal ya.",
+                                                     "Dale like y suscríbete al canal ya.", "pt-BR"))
+        self.assertEqual(traducir.frases_sin_traducir("No copyright infringement intended.",
+                                                      "No copyright infringement intended.", "en"), [])
+
+    def test_guardar_sube_un_commit_que_quedo_sin_subir(self):
+        if not shutil.which("git"):
+            self.skipTest("sin git")
+        d = tempfile.mkdtemp()
+        remoto = os.path.join(d, "remoto.git")
+        subprocess.run(["git", "init", "-q", "--bare", remoto], check=True)
+        raiz = os.path.join(os.path.dirname(__file__), "..")
+        sh = os.path.join(raiz, "herramientas", "estado.sh")
+        env = dict(os.environ, ESTADO_REMOTO=remoto, GH_TOKEN="x", GITHUB_REPOSITORY="a/b")
+        t = os.path.join(d, "t")
+        os.makedirs(t)
+        subprocess.run(["bash", sh, "traer"], cwd=t, env=env, check=True, capture_output=True)
+        e = os.path.join(t, "_estado", "estado.json")
+        principal.guardar({"vistos": ["1"], "videos": {}}, e)
+        subprocess.run(["bash", sh, "guardar"], cwd=t, env=env, check=True, capture_output=True)
+        # Ahora un commit local que no llegó a subir (como tras un «guardar rapido» fallido)
+        subprocess.run(["bash", sh, "traer"], cwd=t, env=env, check=True, capture_output=True)
+        principal.guardar({"vistos": ["1", "2"], "videos": {}}, e)
+        g = ["git", "-C", os.path.join(t, "_estado"), "-c", "user.name=x", "-c", "user.email=x@x"]
+        subprocess.run(g + ["add", "estado.json"], check=True)
+        subprocess.run(g + ["commit", "-q", "-m", "local"], check=True)
+        p = subprocess.run(["bash", sh, "guardar"], cwd=t, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = subprocess.run(["git", "--git-dir", remoto, "show", "estado:estado.json"], capture_output=True, text=True)
+        self.assertIn('"2"', out.stdout)
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_503_enfria_el_modelo(self):
+        golpes = {}
+
+        def g(url, cab, datos, metodo):
+            m = json.loads(datos)["model"]
+            golpes[m] = golpes.get(m, 0) + 1
+            return resp(503) if m == "uno" else gemini({"ok": 1})
+        self.rutas["generativelanguage"] = g
+        conf = json.loads(json.dumps(CONF))
+        conf["ia"]["modelos_texto"] = ["uno", "dos"]
+        for _ in range(2):
+            ia.pedir(conf, "x", "y", registro=lambda *_: None)
+        self.assertEqual(golpes["uno"], 1)
+
+    def test_publicar_arranca_sin_site_packages(self):
+        raiz = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        p = subprocess.run([sys.executable, "-B", "-I", "-S", "-c",
+                            'import sys; sys.path.insert(0, "."); import idiomas.__main__, idiomas.principal; '
+                            'print("numpy" in sys.modules)'], cwd=raiz, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "False"), p.stderr)
+
+    def test_ipv6_tras_un_dos_puntos(self):
+        for t in ("addr:2001:0db8:85a3:0000:0000:8a2e:0370:7334", "ip :2001:db8:1:2:3:4:5:6"):
+            self.assertNotIn("2001", red.sin_urls(t))
+        for t in ("00:00:00", "01:23:45", "x.py:123: error"):
+            self.assertEqual(red.sin_urls(t), t)
+
+    def test_json_roto_no_frena_los_subtitulos(self):
+        from idiomas import youtube_edicion as ye
+        d = tempfile.mkdtemp()
+        open(os.path.join(d, "titulos_y_descripciones.json"), "w").write("{roto")
+        open(os.path.join(d, "subtitulos_fr.srt"), "w").write("1\n00:00:00,000 --> 00:00:01,000\nx\n")
+        self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": "abcdefghijk", "snippet": {
+            "channelId": CONF["canal_id"], "defaultLanguage": "es-ES"}, "status": {"privacyStatus": "public"}}]})
+        self.rutas["/captions?"] = lambda u, c, dat, m: resp(200, {"id": "c"}) if m == "POST" else resp(200, {"items": []})
+        with mock.patch.dict(os.environ, {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_IDIOMAS": "e"}):
+            hecho, avisos = ye.publicar(CONF, "abcdefghijk", d, ["fr"], lambda *_: None)
+        self.assertEqual(hecho["subtitulos"], ["fr"])
+        self.assertTrue(any("titulos_y_descripciones.json" in a for a in avisos))
+
+
 if __name__ == "__main__":
     unittest.main()

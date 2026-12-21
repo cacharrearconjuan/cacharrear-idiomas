@@ -140,6 +140,8 @@ def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=prin
                 ESTADO["agotados"].add(m)
             elif "429" in str(e):
                 ESTADO["enfria"][m] = time.time() + 75
+            elif "HTTP 503" in str(e):              # (saturado: no volver a probarlo en cada idioma)
+                ESTADO["enfria"][m] = time.time() + 85
     raise FalloIA("; ".join(motivos) or "ningún modelo disponible")
 
 

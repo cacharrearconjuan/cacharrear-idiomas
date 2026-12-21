@@ -37,7 +37,9 @@ SIGLAS_TECNICAS = {"USB", "NAS", "OMV", "APK", "DNS", "BIOS", "UEFI", "SSD", "HD
 # Palabras de función del español: una frase que no lleva ninguna es un nombre propio o inglés («Grand Theft Auto
 # San Andreas», «Special thanks to…»), no español sin traducir
 FUNCION_ES = {"el", "la", "los", "las", "de", "del", "que", "con", "para", "por", "en", "y", "un", "una", "tu", "te",
-              "os", "es", "lo", "se", "al", "mi", "tus", "sus", "su", "no", "si", "más", "muy", "como", "pero"}
+              "os", "es", "lo", "se", "al", "mi", "tus", "sus", "su", "si", "más", "muy", "como", "pero"}
+# En portugués de Brasil, solo cuentan palabras que no existen en portugués («para», «de», «que», «como» sí existen)
+SOLO_ES_NO_PT = {"el", "la", "los", "las", "del", "con", "y", "en", "un", "una", "es", "al", "muy", "pero"}
 # Español colado en una descripción en portugués de Brasil (palabras que en portugués se escriben de otra forma)
 MARCADORES_ES_PT = {"también", "después", "ahora", "aquí", "versión", "configuración", "archivo", "archivos",
                     "pantalla", "carpeta", "enlace", "enlaces", "suscríbete", "herramienta", "herramientas",
@@ -122,7 +124,7 @@ def en_su_idioma(idioma, texto, original="", minimo=0.2):
     return True
 
 
-def frases_sin_traducir(traduccion, original, minimo=20):
+def frases_sin_traducir(traduccion, original, idioma="", minimo=20):
     """Frases del original (de `minimo` letras o más y 3 palabras o más que no sean nombres técnicos, sin enlaces,
     capítulos ni hashtags) que siguen tal cual en la traducción: Gemini a veces deja en español el primer párrafo y
     traduce el resto. («Cacharrear con Juan» o «PlayStation 5 Slim» no cuentan: son nombres.)"""
@@ -134,7 +136,8 @@ def frases_sin_traducir(traduccion, original, minimo=20):
             normales = [w for w in re.findall(r"[^\W\d_]+", f) if not _tecnica(w)]
             if len(normales) < 3 or sum(len(w) for w in normales) < minimo:
                 continue
-            if not {w.lower() for w in normales} & (FUNCION_ES | SOLO_ESPANOL):   # (nombres propios o inglés)
+            marcas = (MARCADORES_ES_PT | SOLO_ES_NO_PT) if idioma == "pt-BR" else (FUNCION_ES | SOLO_ESPANOL)
+            if not {w.lower() for w in normales} & marcas:   # (nombres propios, inglés, o igual en portugués)
                 continue
             if " " + _norm_es(f) + " " in traduccion_n:
                 out.append(f)
@@ -155,9 +158,10 @@ def motivo_mala(idioma, titulo, descripcion, titulo_es, descripcion_es):
     if not en_su_idioma(idioma, titulo, titulo_es):
         return "el título no está traducido"
     if descripcion_es and len(re.findall(r"[^\W\d_]", _limpio(descripcion_es))) >= 40:
-        if not en_su_idioma(idioma, descripcion, descripcion_es, minimo=0.35):
+        # (en chino cada carácter vale por varias letras latinas: Rufus, Ventoy, Docker… bajan mucho el porcentaje)
+        if not en_su_idioma(idioma, descripcion, descripcion_es, minimo=0.20 if idioma == "zh-CN" else 0.35):
             return "la descripción no está traducida"
-        if frases_sin_traducir(descripcion, descripcion_es):
+        if frases_sin_traducir(descripcion, descripcion_es, idioma):
             return "la descripción tiene frases en español"
         if idioma == "pt-BR" and _espanol_en_pt(descripcion):
             return "la descripción tiene español colado"

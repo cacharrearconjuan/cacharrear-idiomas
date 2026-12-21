@@ -58,10 +58,12 @@ guardar() {
   git config user.email "idiomas-bot@users.noreply.github.com"
   git add estado.json
   # Solo estado.json: nada de audios ni textos en esta rama pública.
-  if git rev-parse -q --verify HEAD >/dev/null; then
-    git diff --cached --quiet && exit 0
+  # Sin cambios nuevos: nada que hacer… salvo que quedara un commit sin subir (un «guardar rapido» que falló)
+  if git rev-parse -q --verify HEAD >/dev/null && git diff --cached --quiet; then
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse -q --verify origin/estado 2>/dev/null || true)" ] && exit 0
+  else
+    git commit -q -m "estado"
   fi
-  git commit -q -m "estado"
   for i in $(seq 1 "$MAX_INTENTOS"); do
     if salida=$(timeout 90 git push -q origin HEAD:estado 2>&1); then
       cp estado.json .base.json

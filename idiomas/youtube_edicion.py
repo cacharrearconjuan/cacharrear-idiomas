@@ -309,16 +309,16 @@ def publicar(conf, yt_id, salida, completos, registro=print, idiomas=None, corre
                     return hecho, avisos + [CUOTA]
                 avisos.append(f"Español: subtítulos revisados sin subir ({red.sin_urls(ex)[:100]})")
         ruta = os.path.join(salida, "titulos_y_descripciones.json")
-        meta = {}
-        if os.path.exists(ruta):
-            try:
-                with open(ruta, encoding="utf-8") as f:
-                    meta = {c: m for c, m in json.load(f).items() if c in idiomas}
-            except (ValueError, OSError, AttributeError) as ex:
-                raise FalloEdicion(f"no se pudo leer titulos_y_descripciones.json ({type(ex).__name__})") from None
-        for c in idiomas:                           # (sin texto nuevo porque ya lo tenía: también se cuenta)
-            meta.setdefault(c, {})
         try:
+            meta = {}
+            if os.path.exists(ruta):                # (roto: aviso, y los subtítulos se suben igual)
+                try:
+                    with open(ruta, encoding="utf-8") as f:
+                        meta = {c: m for c, m in json.load(f).items() if c in idiomas}
+                except (ValueError, OSError, AttributeError) as ex:
+                    raise FalloEdicion(f"no se pudo leer titulos_y_descripciones.json ({type(ex).__name__})") from None
+            for c in idiomas:                       # (sin texto nuevo porque ya lo tenía: también se cuenta)
+                meta.setdefault(c, {})
             hecho["titulos"], hecho["corregidos"], av, hecho["ya_estaban"] = publicar_titulos(
                 acceso, yt_id, conf, meta, registro, corregir, permitir_oculto)
             avisos += av
