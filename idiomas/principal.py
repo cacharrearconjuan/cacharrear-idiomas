@@ -129,16 +129,26 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
 
     def cambio(x):
         x["error"] = error
-        if int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
+        if x.pop("rehaciendo", False):              # ya estaba hecho: se queda hecho (lo de YouTube sigue ahí)
+            x["estado"] = "hecho"
+            x.pop("reintentar_en", None)
+        elif int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
             x["estado"] = "error"
         else:
             x["estado"] = "esperando"
             x["reintentar_en"] = iso(ahora() + timedelta(hours=2 * int(x.get("intentos") or 1)))
         x["actualizado"] = iso(ahora())
     x = _cambiar(ruta_estado, yt_id, cambio)
+    if "not a bot" in error or "Sign in to confirm" in error:
+        error_corto = "YouTube pide comprobar que no es un robot desde la conexión de casa (pasa si se bajan muchos vídeos)"
+    else:
+        error_corto = error
     if x["estado"] == "error":
         entregar.mandar(f"⚠️ 🌍 No he podido sacar los idiomas de «{x.get('titulo', yt_id)}» tras "
-                        f"{x.get('intentos')} intentos: {error}. Pídelo a mano cuando quieras.")
+                        f"{x.get('intentos')} intentos: {error_corto}. Pídelo a mano cuando quieras.")
+    elif x["estado"] == "hecho":
+        entregar.mandar(f"⚠️ 🌍 No he podido rehacer los idiomas de «{x.get('titulo', yt_id)}»: {error_corto}. "
+                        "Lo que ya estaba en YouTube sigue igual.")
     registro(f"[procesar] {yt_id}: {error}")
 
 
@@ -191,6 +201,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
         return None
     x = e["videos"].setdefault(yt_id, {"titulo": v["titulo"][:150], "publicado": v["publicado"], "intentos": 0})
+    if x.get("estado") == "hecho":                  # (pedido a mano de un vídeo ya hecho: cuenta de intentos nueva,
+        x.update(intentos=0, rehaciendo=True)       #  y si falla se queda «hecho», no «error»)
     x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()))
     x.pop("reintentar_en", None)
     _guardar_ya(e, ruta_estado)
@@ -342,6 +354,7 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print):
         pub = x.setdefault("en_youtube", {})   # («publicado» ya es la fecha del vídeo)
         for k in ("espanol", "titulos", "corregidos", "subtitulos"):
             pub[k] = sorted(set(pub.get(k) or []) | set(hecho[k]))
+        x.pop("rehaciendo", None)
         x.update(estado="hecho" if ok else "esperando", actualizado=iso(ahora()))
         if not ok:
             x["error"] = "no llegó a Telegram"

@@ -918,3 +918,25 @@ class TestRevisarTraducciones(ConRed):
         out = traducir.corregir_espanol(CONF, fs, lambda *_: None)
         self.assertEqual(out[0]["texto"], "Instala Atlas Manager en el PC.")
         self.assertEqual(out[1]["texto"], "vale")                 # (una «corrección» que es otra frase: fuera)
+
+
+class TestRehacer(ConRed):
+    def test_rehacer_un_hecho_que_falla_se_queda_hecho(self):
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        v = video()
+        principal.guardar({"videos": {v["id"]: {"estado": "hecho", "intentos": 4}}}, ruta)
+        avisos = []
+        with mock.patch.object(principal, "_guardar_ya", principal.guardar), \
+                mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                mock.patch.object(entregar, "mandar", avisos.append), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: (_ for _ in ()).throw(fuente.FalloFuente(
+                    "ERROR: Sign in to confirm you're not a bot"))), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+            self.assertFalse(principal.procesar(CONF, ruta, v["id"], d, a_mano=True, registro=lambda *_: None))
+        x = principal.cargar(ruta)["videos"][v["id"]]
+        self.assertEqual((x["estado"], x["intentos"]), ("hecho", 1))
+        self.assertNotIn("rehaciendo", x)
+        self.assertIn("no es un robot", avisos[-1])
+        self.assertIn("sigue igual", avisos[-1])
