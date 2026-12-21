@@ -2,7 +2,7 @@
  "desde": "2026-12-20T21:22:47Z",
  "videos": {
   "qBd27RUu-D4": {
-   "actualizado": "2026-12-21T04:03:25Z",
+   "actualizado": "2026-12-21T16:11:09Z",
    "doblados": [
     "fr",
     "hi",
@@ -33,7 +33,7 @@
      "zh-CN"
     ]
    },
-   "estado": "hecho",
+   "estado": "procesando",
    "idiomas": [
     "fr",
     "hi",
@@ -51,7 +51,9 @@
     "zh-CN"
    ],
    "publicado": "2026-12-16T18:00:22Z",
-   "titulo": "Cómo INSTALAR AtlasOS en Windows 11 DESDE CERO con Atlas Manager | Windows Ligero y Sin Bloatware"
+   "rehaciendo": true,
+   "titulo": "Cómo INSTALAR AtlasOS en Windows 11 DESDE CERO con Atlas Manager | Windows Ligero y Sin Bloatware",
+   "trabajo_id": "50842628300-1"
   }
  },
  "vistos": [
