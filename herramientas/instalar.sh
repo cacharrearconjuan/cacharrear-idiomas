@@ -13,7 +13,7 @@ for intento in 1 2 3; do
   [ "$intento" = 3 ] && exit 1
 done
 for intento in 1 2 3; do
-  timeout 300 python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts && exit 0
+  timeout 300 python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts bgutil-ytdlp-pot-provider && exit 0
   echo "pip falló (intento $intento); reintento en 20 s"
   sleep 20
 done

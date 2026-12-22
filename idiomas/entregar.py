@@ -114,8 +114,10 @@ def mandar_archivo(ruta, pie=""):
 
 def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=False):
     """A Telegram, lo mínimo: qué se ha subido solo a YouTube y lo que falta a mano (el audio doblado, que no tiene
-    API): cada audio aparte y, solo si algo no se pudo subir solo, un ZIP pequeño con eso. `oculto`: vídeo en
-    Oculto (sin paquete en GitHub; recuerda pasarlo a Programado)."""
+    API). Los audios y el texto que no se pudo subir solo (.srt, LEEME) van juntos en un ZIP (o varios de ≤ 48 MB).
+    Si faltaron títulos o subtítulos, dice cómo relanzar solo eso (`idiomas=…`, y `solo_titulos=sí` si solo faltan
+    títulos; en vídeos públicos la ronda lo reintenta sola). `oculto`: vídeo en Oculto (sin paquete en GitHub;
+    recuerda pasarlo a Programado)."""
     nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
     studio = f"https://studio.youtube.com/video/{info['id']}/translations"
     tope = float(conf.get("telegram_max_mb", 48)) * 1024 * 1024
@@ -155,13 +157,24 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
         if c in sin_sub:
             partes.append(f"Subtítulos → subtitulos_{c}.srt")
         if partes:
-            ya = any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "subtitulos", "ya_estaban"))
+            ya = any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "subtitulos", "ya_estaban",
+                                                          "subtitulos_ya_estaban"))
             entrar = "ábrelo (ya está en la lista)" if ya else "«Añadir idioma»"
             a_mano.append(f"  · {nombres[c]}: {entrar} → " + " · ".join(partes) + " → Publicar")
     if a_mano:
         lineas += ["", f"👉 Te toca en Studio → Idiomas: {studio}"] + a_mano
     else:
         lineas += ["", "Nada que subir a mano."]
+    sin_titulo = [c for c in info.get("idiomas") or []
+                  if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]
+    faltan_sub = [c for c in info.get("idiomas") or [] if conf["idiomas"].get(c, {}).get("modo") in ("completo", "texto")
+                  and not info.get("solo_titulos") and c not in completos]
+    if faltan_sub:
+        lista = ",".join(sorted(set(faltan_sub) | set(sin_titulo)))
+        lineas += ["", f"🔁 Para completar lo que faltó: idiomas={lista}"]
+    elif sin_titulo:
+        lineas += ["", f"🔁 Para completar solo los títulos que faltaron (sin bajar audio): idiomas={','.join(sorted(set(sin_titulo)))}"
+                   " · solo_titulos=sí"]
     if oculto:
         lineas.append("🔒 Vídeo en Oculto: cuando subas los audios en Studio, ya puedes pasarlo a Programado.")
     if avisos:
@@ -169,8 +182,6 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
     ok = mandar("\n".join(lineas))
     # Un solo ZIP (o varios de ≤ 48 MB si no cabe): los audios doblados + el texto (.srt o LEEME) que no se pudo
     # subir solo
-    sin_titulo = [c for c in info.get("idiomas") or []
-                  if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]
     ruta_meta = os.path.join(salida, "titulos_y_descripciones.json")
     if os.path.exists(ruta_meta):
         try:

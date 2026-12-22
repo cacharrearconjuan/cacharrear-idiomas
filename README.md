@@ -32,7 +32,9 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    catálogo antiguo no se dobla de golpe. Los privados u ocultos ni se apuntan; cuando salgan públicos, se verán
    (salvo los que ya se prepararon en Oculto: ver abajo).
 2. **Lo que se dice**: el audio se baja por el proxy de casa (yt-dlp por `omv-yt-proxy` con Tailscale; sin él
-   no se llama a YouTube; solo audio, con calma entre peticiones) y Whisper (Groq, gratis) lo transcribe con el
+   no se llama a YouTube; solo audio, con calma entre peticiones). Si en el OMV responde el contenedor de PO
+   tokens (`bgutil-ytdlp-pot-provider`, puerto 4416, por Tailscale y sin pasar por el proxy), yt-dlp lo usa; si no,
+   sigue sin él. Whisper (Groq, gratis) lo transcribe con el
    vocabulario del canal. Las frases se juntan en trozos naturales de 3 a 8 s.
 3. **Traducción** (Gemini con la clave propia, nivel gratis):
    - título (≤ 100 caracteres) y descripción, con todos los enlaces, capítulos y hashtags intactos (si falta
@@ -40,6 +42,8 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
      Helium, que se equivocan menos;
    - subtítulos frase a frase, ajustados a los segundos que dura cada frase, para que el doblaje quepa (aquí,
      primero 3.5 y 3.1 Flash-Lite, que tienen más cupo).
+   - si fallan todos los Gemini, **respaldo con Groq** (`GROQ_API_KEY`, gratis: `openai/gpt-oss-120b` y
+     `qwen/qwen3.8-27b`). Con Groq libre no se espera a un Gemini saturado: se salta al momento.
 4. **Doblaje** (edge-tts, voces neuronales de Microsoft sin clave):
    - cada frase suena en el segundo en que la dice Juan;
    - si no cabe, se acelera como mucho ×1,24 y, si aun así no cabe, la siguiente espera en vez de pisarse;
@@ -52,7 +56,12 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    salvo las corregidas, y nunca si alguien las cambió en Studio desde la revisión; no sube subtítulos de un idioma
    que ya los tiene; con la cuota del día agotada, para.
 6. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (el audio de
-   cada idioma doblado), con el enlace a Studio. El paquete entero queda 7 días en la ejecución de GitHub.
+   cada idioma doblado), con el enlace a Studio. Los audios (y el texto que no se pudo subir solo) llegan en un
+   ZIP, o en varios de ≤ 48 MB. Si faltó algo, dice cómo relanzar solo eso (`idiomas=…`, y `solo_titulos=sí` si
+   solo faltan títulos). El paquete entero queda 7 días en la ejecución de GitHub.
+7. **Autorreparación**: si en un vídeo público quedaron idiomas sin título ni descripción, se apuntan en
+   `pendientes_titulos` y la ronda los reintenta cada hora (hasta `max_intentos`) solo con títulos: sin bajar el
+   audio, sin proxy ni ffmpeg, también durante la pausa de descargas.
 
 ## Secretos (Settings → Secrets and variables → Actions)
 
@@ -66,17 +75,19 @@ El resto son los mismos que ya tiene directo-a-shorts; GitHub no deja copiarlos 
 | `YT_REFRESH_TOKEN_IDIOMAS` | Subir títulos, descripciones y subtítulos (`youtube.force-ssl`; solo en el paso «Publicar») |
 | `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | Entrar en la tailnet para usar el proxy de casa |
 | `GEMINI_API_KEY` | Revisión del español, traducciones y revisión de títulos |
-| `GROQ_API_KEY` | Whisper |
+| `GROQ_API_KEY` | Whisper y respaldo de texto si Gemini falla |
 | `TELEGRAM_ORDENES_TOKEN`, `TELEGRAM_CHAT_ID` | Mandar el paquete al grupo (solo enviar) |
 
 ## Uso a mano
 
 Actions → **idiomas** → *Run workflow*:
 
-- `diagnostico`: comprueba claves, proxy, Gemini, voces (con una síntesis real) y Telegram, y lee en solo lectura
+- `diagnostico`: comprueba claves, proxy (y el servidor de PO tokens, sin tumbar el diagnóstico si no está),
+  Gemini (sin contar el respaldo), Groq (modelo a modelo), voces (con una síntesis real) y Telegram, y lee en solo lectura
   el idioma por defecto y las traducciones de título que ya tiene un vídeo (el de `video`, o el último largo público).
 - `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal). Opcional: `idiomas`
   (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español ya está subido, ni baja el audio.
+  Con `solo_titulos` marcado, solo títulos y descripciones de esos idiomas: sin proxy, sin audio y sin doblaje.
 - `mirar`: lo mismo que hace solo cada 30 min.
 
 ### Preparar un vídeo antes de programarlo (Oculto → Programado)

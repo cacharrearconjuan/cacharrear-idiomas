@@ -20,6 +20,14 @@ def entradas():
         return {}
 
 
+def _ronda(conf, ruta_estado):
+    """El vídeo de la ronda automática; si solo le faltan títulos, sin Tailscale, proxy ni ffmpeg."""
+    vid = principal.mirar(conf, ruta_estado)
+    principal.salida_github("video", vid)
+    x = (principal.cargar(ruta_estado)["videos"].get(vid) or {}) if vid else {}
+    principal.salida_github("solo_titulos", "1" if x.get("pendientes_titulos") else "")
+
+
 def main():
     a = argparse.ArgumentParser(prog="idiomas")
     a.add_argument("modo", choices=["toca", "mirar", "procesar", "publicar", "diagnostico"])
@@ -69,7 +77,7 @@ def main():
             solo = str(ent.get("solo_titulos") or "").lower() in ("1", "true")
             principal.salida_github("solo_titulos", "1" if (vid and solo) else "")
         else:
-            principal.salida_github("video", principal.mirar(conf, x.estado))
+            _ronda(conf, x.estado)
         return
     if x.modo == "mirar":
         principal.salida_github("video", principal.mirar(conf, x.estado))

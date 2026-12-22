@@ -25,6 +25,11 @@ def proxy():
     return os.environ.get("YT_PROXY", "").strip()
 
 
+def pot_url():
+    """El servidor de PO tokens (bgutil-ytdlp-pot-provider) junto al proxy de casa, si respondió."""
+    return os.environ.get("YT_POT_URL", "").strip()
+
+
 def _ytdlp(args, timeout=1800):
     if not shutil.which("yt-dlp"):
         raise FalloFuente("no hay yt-dlp")
@@ -33,10 +38,13 @@ def _ytdlp(args, timeout=1800):
     # (pocos reintentos y con calma: cada uno sale por la conexión de casa, y YouTube pide «no soy un robot»
     #  si ve muchas peticiones seguidas)
     cmd = ["yt-dlp", "--proxy", proxy(), "--js-runtimes", "node", "--no-warnings", "--no-progress",
-           "--retries", "2", "--fragment-retries", "5", "--extractor-retries", "1", "--sleep-requests", "2", *args]
+           "--retries", "2", "--fragment-retries", "5", "--extractor-retries", "1", "--sleep-requests", "2"]
+    if pot_url():                                   # (el plugin llama a su servidor sin el proxy: proxies={'all': None})
+        cmd += ["--extractor-args", f"youtubepot-bgutilhttp:base_url={pot_url()}"]
+    cmd += list(args)
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:            # (sin el comando: lleva el proxy y la dirección del vídeo)
+    except subprocess.TimeoutExpired:            # (sin el comando: lleva el proxy, el PO token y el vídeo)
         raise FalloFuente("tiempo agotado en yt-dlp") from None
     if p.returncode:
         lineas = ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines()

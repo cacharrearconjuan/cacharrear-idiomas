@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -13,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from idiomas import doblar, entregar, fuente, ia, principal, red, traducir, youtube  # noqa: E402
+from idiomas import doblar, entregar, fuente, ia, principal, red, traducir, youtube, youtube_edicion  # noqa: E402
 
 ESCOPOS = "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl"
 
@@ -1972,6 +1973,186 @@ class TestRespaldoYSoloTitulos(ConRed):
         es = "Tutoriel de la scène PS5 en un clic. Dale like y suscríbete al canal para más vídeos."
         self.assertEqual(traducir.frases_sin_traducir("Tutoriel de la scène PS5 en un clic.", es, "fr"), [])
         self.assertTrue(traducir.frases_sin_traducir("Dale like y suscríbete al canal para más vídeos.", es, "fr"))
+
+
+
+class TestPotGroqYAutorreparacion(ConRed):
+    def test_ytdlp_con_y_sin_pot_provider(self):
+        cmds = []
+
+        class P:
+            returncode, stdout, stderr = 0, "", ""
+        with mock.patch.object(fuente.shutil, "which", lambda x: "/usr/bin/" + x), \
+                mock.patch.object(fuente.subprocess, "run", lambda c, **k: cmds.append(c) or P()):
+            with mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": "http://100.1.2.3:4416"}):
+                fuente._ytdlp(["x"])
+            with mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": ""}):
+                fuente._ytdlp(["x"])
+        self.assertIn("youtubepot-bgutilhttp:base_url=http://100.1.2.3:4416", cmds[0])
+        self.assertEqual(cmds[0][cmds[0].index("--proxy") + 1], "http://100.1.2.3:8888")   # (el proxy, siempre)
+        self.assertNotIn("--extractor-args", cmds[1])
+
+        def lento(c, **k):
+            raise fuente.subprocess.TimeoutExpired(c, 1)
+        with mock.patch.object(fuente.shutil, "which", lambda x: "/usr/bin/" + x), \
+                mock.patch.object(fuente.subprocess, "run", lento), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": "http://100.1.2.3:4416"}):
+            with self.assertRaises(fuente.FalloFuente) as ctx:
+                fuente._ytdlp(["x"])
+        self.assertNotIn("100.1.2.3", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+    def test_sin_respaldo_falla_y_con_respaldo_salta_sin_dormir(self):
+        self.rutas["generativelanguage"] = resp(503)
+        self.rutas["api.groq.com"] = gemini({"ok": 1})
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "q"}):
+            with self.assertRaises(ia.FalloIA):
+                ia.pedir(CONF, "x", "y", registro=lambda *_: None, usar_respaldo=False)
+            # Ahora todos los Gemini están enfriando: directo a Groq, sin ningún time.sleep
+            self.assertTrue(all(ia.ESTADO["enfria"].get(m, 0) > time.time() for m in CONF["ia"]["modelos_texto"]))
+            self.pedidos.clear()
+            dormidos = []
+            with mock.patch("time.sleep", dormidos.append):
+                self.assertEqual(ia.pedir(CONF, "x", "y", registro=lambda *_: None), {"ok": 1})
+            self.assertEqual(dormidos, [])
+            self.assertTrue(all("groq" in u for u, _ in self.pedidos))
+
+    def test_clave_de_google_mala_y_groq_vivo(self):
+        ia.ESTADO["clave_mal"] = True
+        llamados = []
+
+        def pedir_largo(conf, s, c, validar=None, **k):
+            validar({"titulo": "x" * 120, "descripcion": "Hola"})
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "q"}), mock.patch.object(ia, "pedir", pedir_largo), \
+                mock.patch.object(traducir, "_acortar", lambda *a, **k: llamados.append(1) or {
+                    "titulo": "Titre", "descripcion": "Bonjour"}):
+            self.assertEqual(traducir._metadatos_uno(CONF, "Título", "Hola", "fr", lambda *_: None)["titulo"], "Titre")
+        self.assertEqual(llamados, [1])
+        # frases(): una tanda que no sale se parte (Groq sigue vivo)
+        lista = [{"id": i, "ini": i, "fin": i + 2, "texto": f"frase número {i} del vídeo"} for i in range(1, 13)]
+        logs = []
+
+        def falla(*a, **k):
+            raise ia.FalloIA("openai/gpt-oss-120b: respuesta cortada (se acabaron los tokens)")
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "q"}), mock.patch.object(ia, "pedir", falla):
+            with self.assertRaises(ia.FalloIA):            # (ninguna sale, pero antes se parte)
+                traducir.frases(CONF, lista, "fr", logs.append)
+        self.assertTrue(any("la parto en dos" in x for x in logs))
+        # Las dos claves rechazadas: no se parte nada
+        ia.ESTADO["clave_mal_respaldo"] = True
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "q"}):
+            self.assertTrue(ia.sin_claves(CONF))
+            self.assertFalse(traducir._puede_partir(CONF, ia.FalloIA("x: respuesta cortada")))
+
+    def test_429_de_groq_y_razonamiento_corto(self):
+        cuerpos, dormidos = [], []
+        veces = {"n": 0}
+
+        def groq(url, cab, datos, metodo):
+            cuerpos.append(json.loads(datos))
+            veces["n"] += 1
+            if veces["n"] == 1:
+                return resp(429, {"error": {"message": "Rate limit reached. Please try again in 32.5s."}})
+            return gemini({"ok": 1})
+        self.rutas["api.groq.com"] = groq
+        conf = dict(CONF, ia=dict(CONF["ia"], modelos_respaldo=["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]))
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "q", "GEMINI_API_KEY": ""}), \
+                mock.patch("time.sleep", dormidos.append):
+            self.assertEqual(ia.pedir(conf, "x", "y", registro=lambda *_: None), {"ok": 1})
+            self.assertIn(32.5, dormidos)
+            self.assertEqual(cuerpos[0]["reasoning_effort"], "low")
+            ia.reiniciar()
+            cuerpos.clear()
+            ia._llamar(conf, "qwen/qwen3.8-27b", [{"role": "user", "content": "y"}], 1000)
+        self.assertNotIn("reasoning_effort", cuerpos[0])
+
+    def test_frances_il_y_a_y_tu_es(self):
+        es = "Hay que reiniciar la consola. Y luego entras en el menú para configurar todo el sistema."
+        self.assertEqual(traducir.frases_sin_traducir("Il y a une console et tu es dans le menu principal.", es, "fr"), [])
+        self.assertTrue(traducir.frases_sin_traducir("Y luego entras en el menú para configurar todo el sistema.", es,
+                                                     "fr"))
+
+    def test_telegram_ya_en_la_lista_y_como_completar(self):
+        d = tempfile.mkdtemp()
+        open(os.path.join(d, "audio_fr.m4a"), "wb").write(b"x" * 10)
+        textos = []
+        info = {"id": "abcdefghijk", "titulo": "Truco", "idiomas": ["fr", "hi", "en"], "completos": ["fr"],
+                "doblados": ["fr"]}
+        hecho = dict(youtube_edicion.vacio(), subtitulos_ya_estaban=["fr"])
+        with mock.patch.object(entregar, "mandar", lambda t, **k: textos.append(t) or True), \
+                mock.patch.object(entregar, "_mandar_archivo", lambda *a, **k: True, create=True):
+            try:
+                entregar.enviar(info, CONF, d, hecho)
+            except Exception:  # noqa: BLE001 (el ZIP no importa aquí)
+                pass
+        self.assertIn("Francés", textos[0])
+        self.assertIn("ábrelo (ya está en la lista)", textos[0])
+        self.assertIn("🔁 Para completar lo que faltó: idiomas=en,fr,hi", textos[0])
+        # Solo títulos que faltan (sin subtítulos pendientes)
+        textos.clear()
+        info2 = dict(info, idiomas=["en", "pt-BR"], completos=[], doblados=[], solo_titulos=True)
+        with mock.patch.object(entregar, "mandar", lambda t, **k: textos.append(t) or True):
+            entregar.enviar(info2, CONF, d, dict(youtube_edicion.vacio(), titulos=["en"]))
+        self.assertIn("idiomas=pt-BR · solo_titulos=sí", textos[0])
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_autorreparacion_de_titulos(self):
+        from idiomas import __main__ as cli
+        d = tempfile.mkdtemp()
+        ruta, trabajo = os.path.join(d, "estado.json"), os.path.join(d, "trabajo")
+        vid = "abcdefghijk"
+        principal.guardar({"vistos": [vid], "desde": "x", "videos": {vid: {
+            "estado": "preparado", "titulo": "Truco", "publicado": "2026-12-20T10:00:00Z", "intentos": 1}}}, ruta)
+
+        def paquete(idiomas):
+            os.makedirs(os.path.join(trabajo, "salida", vid), exist_ok=True)
+            with open(os.path.join(trabajo, "salida", vid, "publicar.json"), "w") as f:
+                json.dump({"id": vid, "titulo": "Truco", "idiomas": idiomas, "completos": [], "doblados": [],
+                           "oculto": False, "solo_titulos": True}, f)
+
+        def publicar_con(titulos):
+            with mock.patch.object(youtube_edicion, "publicar",
+                                   lambda *a, **k: (dict(youtube_edicion.vacio(), titulos=titulos), [])), \
+                    mock.patch.object(entregar, "enviar", lambda *a, **k: True), \
+                    mock.patch.object(principal, "_enlace_artefacto", lambda: ""):
+                return principal.publicar(CONF, ruta, vid, trabajo, registro=lambda *_: None)
+        paquete(list(CONF["idiomas"]))
+        self.assertTrue(publicar_con([c for c in CONF["idiomas"] if c not in ("fr", "hi")]))
+        x = principal.cargar(ruta)["videos"][vid]
+        self.assertEqual((x["estado"], x["pendientes_titulos"]), ("esperando", ["fr", "hi"]))
+        # Pasada la hora, con pausa de descargas: la ronda sí lo elige (no baja nada)
+        e = principal.cargar(ruta)
+        e["pausa_descarga_hasta"] = principal.iso(principal.ahora() + principal.timedelta(hours=5))
+        principal.guardar(e, ruta)
+        luego = principal.ahora() + principal.timedelta(hours=2)
+        self.assertEqual(principal.siguiente(principal.cargar(ruta), CONF, luego), vid)
+        # «toca» de la ronda: solo_titulos=1 (sin Tailscale, proxy ni ffmpeg)
+        salida = os.path.join(d, "out")
+        with mock.patch.object(principal, "mirar", lambda conf, r, registro=print: vid), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": salida, "GITHUB_EVENT_PATH": ""}), \
+                mock.patch.object(sys, "argv", ["idiomas", "toca", f"--estado={ruta}"]):
+            cli.main()
+        self.assertEqual(open(salida).read(), f"video={vid}\nsolo_titulos=1\n")
+        # procesar de la ronda: solo fr e hi, sin proxy ni audio
+        e = principal.cargar(ruta)
+        e["videos"][vid]["reintentar_en"] = None
+        principal.guardar(e, ruta)
+        pedidos = []
+        v = video(id=vid)
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), mock.patch.object(youtube, "videos", lambda a, i: [v]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: pedidos.append(idi) or {
+                    k: {"titulo": "T", "descripcion": "D"} for k in idi}), \
+                mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("no debía bajar")), \
+                mock.patch.dict(os.environ, {"YT_PROXY": ""}):
+            self.assertTrue(principal.procesar(CONF, ruta, vid, trabajo, None, a_mano=False, registro=lambda *_: None,
+                                               forzar_solo_titulos=True))
+        self.assertEqual(pedidos, [["fr", "hi"]])
+        self.assertTrue(publicar_con(["fr", "hi"]))
+        x = principal.cargar(ruta)["videos"][vid]
+        self.assertEqual(x["estado"], "hecho")
+        self.assertNotIn("pendientes_titulos", x)
+        shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

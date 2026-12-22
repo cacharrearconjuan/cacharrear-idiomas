@@ -11,7 +11,9 @@
   "glosario_no_traducir": [
     "Cacharrear con Juan", "PS5", "PS4", "FPKG", "PKG", "Jailbreak", "Exploit", "Payload", "DNS", "Fire TV",
     "Fire Stick", "Windows 11", "Windows", "AtlasOS", "Proxmox", "NAS", "Tailscale", "OMV", "APK", "HDMI",
-    "USB", "BIOS", "UEFI", "SSD", "Payload Manager", "Y2JB", "Webkit", "Kstuff", "GoldHEN", "etaHEN"
+    "USB", "BIOS", "UEFI", "SSD", "Payload Manager", "Y2JB", "Webkit", "Kstuff", "GoldHEN", "etaHEN",
+    "Rufus", "Ventoy", "Docker", "Portainer", "Jellyfin", "Kodi", "Stremio", "Telegram", "Linux", "Android",
+    "Google TV", "PlayStation", "EaseUS"
   ],
   "idiomas": {
     "en":    {"nombre": "Inglés (EE. UU.)",   "modo": "titulos"     , "yt": "en",      "doblar": false, "voz": "en-US-AndrewMultilingualNeural"},
@@ -29,7 +31,7 @@
     "modelos_titulos": ["gemini-3.8-flash", "gemini-helium", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     "respaldo_url": "https://api.groq.com/openai/v1/chat/completions",
     "modelos_respaldo": ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
-    "separacion_respaldo_s": 4,
+    "separacion_respaldo_s": 6,
     "separacion_s": 5,
     "separacion_flash_s": 13,
     "frases_por_tanda": 65

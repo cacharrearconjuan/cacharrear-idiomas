@@ -59,6 +59,7 @@ def mezclar(base, mio, suyo, clave=None):
             out.pop("error", None)
             out.pop("reintentar_en", None)
             out.pop("trabajo_id", None)
+            out.pop("pendientes_titulos", None)
         return out
     if isinstance(mio, list) and isinstance(suyo, list):
         b = base if isinstance(base, list) else []

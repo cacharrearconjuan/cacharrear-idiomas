@@ -90,7 +90,15 @@ jobs:
           # (recién entrado en Tailscale, el camino a casa tarda un poco: hasta 4 intentos)
           for i in 1 2 3 4; do
             if [ "$(curl -s -o /dev/null -w '%{http_code}' -x "http://$IP:8888" --max-time 20 https://www.youtube.com/generate_204)" = "204" ]; then
-              echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; echo "proxy listo"; exit 0
+              echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; echo "proxy listo"
+              # PO tokens (bgutil-ytdlp-pot-provider, contenedor yt-proxy-pot): si no está, se sigue sin ellos
+              for j in 1 2; do
+                if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$IP:4416/ping")" = "200" ]; then
+                  echo "YT_POT_URL=http://$IP:4416" >> "$GITHUB_ENV"; echo "pot-provider listo"; exit 0
+                fi
+                [ "$j" = 2 ] || sleep 3
+              done
+              echo "pot-provider no responde (sigo sin PO token)"; exit 0
             fi
             [ "$i" = 4 ] || sleep 6
           done
@@ -182,7 +190,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m pip install -q -r requirements.txt
-          python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts
+          python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts bgutil-ytdlp-pot-provider
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
         continue-on-error: true
@@ -196,7 +204,11 @@ jobs:
         if: steps.tsproxy.outcome == 'success'
         run: |
           IP=$(tailscale ip -4 omv-yt-proxy 2>/dev/null | head -1)
-          if [ -n "$IP" ]; then echo "::add-mask::$IP"; echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"; fi
+          if [ -n "$IP" ]; then
+            echo "::add-mask::$IP"
+            echo "YT_PROXY=http://$IP:8888" >> "$GITHUB_ENV"
+            echo "YT_POT_URL=http://$IP:4416" >> "$GITHUB_ENV"   # (lo comprueba el diagnóstico)
+          fi
       - name: Diagnóstico
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}

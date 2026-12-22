@@ -77,14 +77,15 @@ def _toca(x, momento):
 
 
 def siguiente(e, conf, momento=None):
-    """El vídeo pendiente más antiguo que ya toca (los que fallaron esperan su turno). Nada mientras dure la pausa
-    de descargas («no soy un robot» en la conexión de casa: insistir con otro vídeo lo alarga)."""
+    """El vídeo pendiente más antiguo que ya toca (los que fallaron esperan su turno). Mientras dure la pausa de
+    descargas («no soy un robot» en la conexión de casa: insistir con otro vídeo lo alarga), solo los que esperan
+    únicamente títulos (`pendientes_titulos`: no bajan nada)."""
     momento = momento or ahora()
     pausa = fecha(e.get("pausa_descarga_hasta"))
-    if pausa and pausa > momento:
-        return ""
+    en_pausa = bool(pausa and pausa > momento)
     pend = [(x.get("publicado") or "", k) for k, x in e["videos"].items()
-            if _toca(x, momento) and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4))]
+            if _toca(x, momento) and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4))
+            and (not en_pausa or x.get("pendientes_titulos"))]
     return min(pend)[1] if pend else ""
 
 
@@ -243,10 +244,15 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         registro(f"[procesar] {len(raros)} idioma(s) desconocido(s)" + (f": {', '.join(codigos)}" if codigos else ""))
         return False
     e = cargar(ruta_estado)
+    previo = e["videos"].get(yt_id) or {}
+    if not oculto and not a_mano and not idiomas and previo.get("pendientes_titulos"):
+        # Ronda automática de un vídeo al que le faltaron títulos: solo esos, sin bajar nada
+        idiomas = [c for c in previo["pendientes_titulos"] if c in conf["idiomas"]]
+        forzar_solo_titulos = True
+        registro(f"[procesar] títulos pendientes de la otra vez: {', '.join(idiomas) or 'ninguno'}")
     idiomas = list(idiomas or []) or todos
     esp = conf.get("espanol") or {}
     con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
-    previo = e["videos"].get(yt_id) or {}
     # Pedido a mano solo de idiomas de títulos y con el español ya en YouTube: ni proxy, ni audio, ni Whisper
     en_yt = previo.get("en_youtube") or {}
     solo_titulos = not con_texto and ("es" in (en_yt.get("espanol") or []) or "es" in (en_yt.get("espanol_ya_estaba")
@@ -493,6 +499,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
         json.dump({"id": yt_id, "titulo": v["titulo"], "idiomas": candidatos, "completos": sorted(textos),
                    "doblados": sorted(doblados), "corregir": corregir, "oculto": discreto,
+                   "solo_titulos": bool(solo_titulos),
                    "espanol": os.path.exists(os.path.join(salida, "subtitulos_es.srt")), "avisos": avisos},
                   f, ensure_ascii=False)
     if not discreto:
@@ -552,6 +559,10 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
         ok = entregar.enviar(info, conf, salida, hecho, "" if discreto else _enlace_artefacto(), avisos,
                              oculto=discreto)
         publicado = any(hecho.get(k) for k in EN_YOUTUBE)   # (lo que ya estaba también cuenta: no hay que rehacerlo)
+        # Idiomas pedidos que se quedaron sin título ni descripción: en un vídeo público, la ronda los reintenta
+        faltan_tit = [] if discreto or not conf.get("publicar_en_youtube", True) else [
+            c for c in info.get("idiomas") or []
+            if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]
         if discreto:
             if ok or publicado:                     # (cuando se publique, la ronda lo reconoce por su huella)
                 e = cargar(ruta_estado)
@@ -571,12 +582,20 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
             era = x.pop("rehaciendo", False)
             x.pop("trabajo_id", None)
             x["actualizado"] = iso(ahora())
-            if ok:
+            if ok and faltan_tit and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4)):
+                # (solo títulos, en una hora: la ronda los rehace sin bajar el audio)
+                x["pendientes_titulos"] = faltan_tit
+                x["estado"] = "esperando"
+                x.pop("error", None)
+                x["reintentar_en"] = iso(ahora() + timedelta(hours=1))
+            elif ok:
+                x.pop("pendientes_titulos", None)
                 x["estado"] = "hecho"
                 x.pop("error", None)
                 x.pop("reintentar_en", None)
             elif era or publicado:
                 # Ya está en YouTube (o ya estaba hecho): no se repite todo (audio, Whisper, IA, voz) por Telegram
+                x.pop("pendientes_titulos", None)
                 x["estado"] = "hecho"
                 x["error"] = "no llegó a Telegram (el paquete está 7 días en GitHub)"
                 x.pop("reintentar_en", None)
@@ -620,6 +639,23 @@ def _proxy_responde():
             time.sleep(10)
 
 
+def _pot_responde():
+    """/ping del servidor de PO tokens (bgutil-ytdlp-pot-provider), directo por Tailscale (sin el proxy, que solo deja
+    pasar a YouTube): 2 intentos, 5 s entre ellos. True si responde 200."""
+    import urllib.request
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for intento in range(2):
+        try:
+            with op.open(fuente.pot_url().rstrip("/") + "/ping", timeout=10) as r:
+                if r.status == 200:
+                    return True
+        except Exception:  # noqa: BLE001  (sin el detalle: llevaría la dirección)
+            pass
+        if intento == 0:
+            time.sleep(5)
+    return False
+
+
 def diagnostico(conf, video_id="", parte="todo"):
     """Comprueba claves y servicios sin escribir nada. `parte`: "todo", "resto" (todo menos la clave de edición) o
     "edicion" (solo la clave de edición: en GitHub va en un paso aparte, sin yt-dlp ni edge-tts al lado)."""
@@ -648,15 +684,22 @@ def diagnostico(conf, video_id="", parte="todo"):
         if estado != 204:
             raise RuntimeError(f"YouTube respondió {estado} por el proxy")
         return "YouTube responde por el proxy de casa (204) y yt-dlp está instalado"
-    ok &= _probar("Proxy de casa y yt-dlp", proxy)
-    ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000) and "responde")
+    proxy_ok = _probar("Proxy de casa y yt-dlp", proxy)
+    ok &= proxy_ok
+    if proxy_ok and fuente.pot_url():               # (no tumba el diagnóstico: sin PO token, yt-dlp sigue igual)
+        if _pot_responde():
+            print("✅ PO tokens (pot-provider, puerto 4416): responde (200)")
+        else:
+            print("⚠️ PO tokens (pot-provider, puerto 4416): no responde; yt-dlp seguirá sin PO token")
+    ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000,
+                                                     usar_respaldo=False) and "responde")
     def titulos():
         """El primero de modelos_titulos y, si está saturado, el resto de su cascada (en verde si alguno responde)."""
         lista = list(conf["ia"].get("modelos_titulos") or [])
         saturado = ""
         for m in lista:
             try:
-                ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000, modelos=[m])
+                ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000, modelos=[m], usar_respaldo=False)
                 return f"responde {m}" + (f" ({saturado})" if saturado else "")
             except ia.FalloIA as ex:
                 if not saturado:
@@ -669,18 +712,18 @@ def diagnostico(conf, video_id="", parte="todo"):
         lista = list(conf["ia"].get("modelos_respaldo") or [])
         if not lista or not ia.clave_respaldo():
             raise RuntimeError("sin modelos_respaldo o sin GROQ_API_KEY")
-        respondieron = []
+        respondieron, fallan = [], []
         for m in lista:
             try:
                 ia._cascada(conf, [m], [{"role": "system", "content": "JSON only."},
                                         {"role": "user", "content": 'Reply {"ok": 1}'}], 1000, None,
                             lambda *_: None, [], "clave_mal_respaldo")
                 respondieron.append(m)
-            except ia.FalloIA:
-                pass
+            except ia.FalloIA as ex:
+                fallan.append(f"{m}: {str(ex)[:60]}")
         if not respondieron:
-            raise RuntimeError("ningún modelo de respaldo responde")
-        return "responde " + ", ".join(respondieron)
+            raise RuntimeError("ningún modelo de respaldo responde (" + "; ".join(fallan) + ")")
+        return "responde " + ", ".join(respondieron) + (f" (falla: {'; '.join(fallan)})" if fallan else "")
     ok &= _probar("Groq (respaldo de texto)", respaldo)
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
         RuntimeError("falta GROQ_API_KEY")))
