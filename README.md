@@ -85,6 +85,8 @@ Actions → **idiomas** → *Run workflow*:
 - `diagnostico`: comprueba claves, proxy (y el servidor de PO tokens, sin tumbar el diagnóstico si no está),
   Gemini (sin contar el respaldo), Groq (modelo a modelo), voces (con una síntesis real) y Telegram, y lee en solo lectura
   el idioma por defecto y las traducciones de título que ya tiene un vídeo (el de `video`, o el último largo público).
+  La clave de edición se comprueba en un trabajo aparte (`diagnostico_edicion`): sin pip, sin yt-dlp ni edge-tts,
+  con `python -B -I -S`.
 - `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal). Opcional: `idiomas`
   (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español ya está subido, ni baja el audio.
   Con `solo_titulos` marcado, solo títulos y descripciones de esos idiomas: sin proxy, sin audio y sin doblaje.
