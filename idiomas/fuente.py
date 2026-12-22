@@ -39,7 +39,8 @@ def _puente_pot(destino, stats=None):
     POST el campo «proxy» que el plugin le añade siempre (el --proxy de yt-dlp): en el OMV esa dirección no se alcanza
     desde el contenedor y el tinyproxy solo deja pasar a YouTube; el servidor sale directo por la conexión de casa.
     Hacia el OMV va directo por Tailscale (sin proxy). Nunca registra el token ni la dirección. Da "" si no hay
-    `destino`; si no, la URL local que hay que pasarle a yt-dlp. `stats` (dict): pedidos, proxy_quitado, tokens_ok."""
+    `destino`; si no, la URL local que hay que pasarle a yt-dlp. `stats` (dict): pings, pedidos, proxy_quitado,
+    tokens_ok."""
     if not destino:
         yield ""
         return
@@ -48,7 +49,7 @@ def _puente_pot(destino, stats=None):
     import urllib.request
     if stats is None:
         stats = {}
-    for k in ("pedidos", "proxy_quitado", "tokens_ok"):
+    for k in ("pings", "pedidos", "proxy_quitado", "tokens_ok"):
         stats.setdefault(k, 0)
     base = destino.rstrip("/")
     op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -87,6 +88,9 @@ def _puente_pot(destino, stats=None):
             self.wfile.write(datos)
 
         def do_GET(self):
+            if self.path.startswith("/ping"):           # (el plugin cargó y llegó al puente)
+                with candado:
+                    stats["pings"] += 1
             self._reenviar()
 
         def do_POST(self):
@@ -115,7 +119,20 @@ def _puente_pot(destino, stats=None):
         srv.server_close()
 
 
+def lineas_pot(texto, maximo=6):
+    """De la salida de `yt-dlp -v`, solo las líneas de PO tokens, sin direcciones ni nada con pinta de token."""
+    out = []
+    for linea in (texto or "").splitlines():
+        if "PO Token Providers:" in linea or "[pot" in linea:
+            linea = re.sub(r"[A-Za-z0-9_-]{32,}", "<token>", red.sin_urls(linea.strip()))
+            out.append(linea[:200])
+            if len(out) >= maximo:
+                break
+    return out
+
+
 def _ytdlp(args, timeout=1800, stats_pot=None):
+    """Lanza yt-dlp (siempre por el proxy de casa) y devuelve el proceso terminado; FalloFuente si falla."""
     if not shutil.which("yt-dlp"):
         raise FalloFuente("no hay yt-dlp")
     if not proxy():                                 # nunca a YouTube desde GitHub sin pasar por casa
@@ -136,6 +153,7 @@ def _ytdlp(args, timeout=1800, stats_pot=None):
         lineas = ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines()
         errores = [x for x in lineas if "ERROR" in x[:20]]
         raise FalloFuente(red.sin_urls(" | ".join(errores[-2:])[:400] or f"yt-dlp terminó con código {p.returncode}"))
+    return p
 
 
 def bajar_audio(yt_id, carpeta):

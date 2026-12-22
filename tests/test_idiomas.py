@@ -2246,7 +2246,7 @@ class TestPuentePot(unittest.TestCase):
             srv.server_close()
         self.assertEqual(recibidos[0], ("GET", "/ping", None))
         self.assertEqual(recibidos[1], ("POST", "/get_pot", {"content_binding": "abc"}))   # sin «proxy»
-        self.assertEqual(stats, {"pedidos": 1, "proxy_quitado": 1, "tokens_ok": 1})
+        self.assertEqual(stats, {"pings": 1, "pedidos": 1, "proxy_quitado": 1, "tokens_ok": 1})
         with fuente._puente_pot("") as local:
             self.assertEqual(local, "")
 
@@ -2261,7 +2261,56 @@ class TestPuentePot(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 op.open(pet, timeout=20)
         self.assertEqual(ctx.exception.code, 502)
-        self.assertEqual(stats, {"pedidos": 1, "proxy_quitado": 1, "tokens_ok": 0})
+        self.assertEqual(stats, {"pings": 0, "pedidos": 1, "proxy_quitado": 1, "tokens_ok": 0})
+
+
+    def test_lineas_pot_sin_direcciones_ni_tokens(self):
+        tok = "MnQxAbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abc"
+        salida = "\n".join([
+            "[debug] yt-dlp version 2026.12.01",
+            "[debug] [youtube] [pot] PO Token Providers: bgutil:http-1.2.3 (external), bgutil:script-1.2.3 (external)",
+            "[debug] [youtube] [pot:bgutil:http] Using base_url http://127.0.0.1:41234 via proxy http://100.64.0.1:8888",
+            f"[debug] [youtube] [pot] Fetched gvs PO Token for mweb client: {tok}",
+            "[youtube] abcdefghijk: Downloading webpage",
+        ] + [f"[debug] [pot] línea {i}" for i in range(10)])
+        out = fuente.lineas_pot(salida)
+        self.assertEqual(len(out), 6)
+        self.assertIn("PO Token Providers: bgutil:http-1.2.3", out[0])
+        juntas = " ".join(out)
+        self.assertNotIn(tok, juntas)
+        self.assertIn("<token>", juntas)
+        for x in ("100.64.0.1", "127.0.0.1", "http://"):
+            self.assertNotIn(x, juntas)
+        self.assertFalse(any("Downloading webpage" in x for x in out))
+
+    def test_diagnostico_aviso_si_no_hay_token(self):
+        class P:
+            returncode, stdout = 0, ""
+            stderr = "[debug] [youtube] [pot] PO Token Providers: bgutil:http-1.2.3 (external)"
+
+        def ytdlp(args, timeout=0, stats_pot=None):
+            stats_pot.update(pings=1, pedidos=0, proxy_quitado=0, tokens_ok=0)
+            return P()
+        impresas = []
+        with mock.patch.object(fuente, "_ytdlp", ytdlp), mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"localizations": {}, "default_language": "",
+                                                                               "default_audio_language": ""}), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": "http://100.1.2.3:4416"}), \
+                mock.patch("builtins.print", impresas.append):
+            nombre = "yt-dlp + PO token (sin descargar)"
+            with mock.patch.object(principal, "_probar", lambda n, f: n != nombre or self._en(f, impresas)):
+                principal.diagnostico(CONF, "abcdefghijk", parte="resto")
+        linea = next(x for x in impresas if "pings" in x)
+        self.assertTrue(linea.startswith("⚠️"))
+        self.assertIn("pings: 1", linea)
+        self.assertIn("PO Token Providers: bgutil:http-1.2.3", linea)
+
+    def _en(self, f, impresas):
+        try:
+            impresas.append("✅ " + f())
+        except principal.Aviso as ex:
+            impresas.append("⚠️ " + str(ex))
+        return True
 
 
 if __name__ == "__main__":

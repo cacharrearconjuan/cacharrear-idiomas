@@ -616,9 +616,16 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
             shutil.rmtree(salida, ignore_errors=True)
 
 
+class Aviso(Exception):
+    """Algo a vigilar que no tumba el diagnóstico (sale con ⚠️)."""
+
+
 def _probar(nombre, f):
     try:
         print(f"✅ {nombre}: {f()}")
+        return True
+    except Aviso as ex:
+        print(f"⚠️ {nombre}: {red.sin_urls(ex)[:400]}")
         return True
     except Exception as ex:  # noqa: BLE001
         print(f"❌ {nombre}: {type(ex).__name__}: {red.sin_urls(ex)[:200]}")
@@ -803,16 +810,23 @@ def diagnostico(conf, video_id="", parte="todo"):
 
     def ytdlp_pot():
         """Solo con un vídeo pedido que sea público y del canal: yt-dlp saca los formatos sin bajar nada, por el proxy
-        y con el puente de PO tokens; solo se muestran los contadores del puente."""
+        y con el puente de PO tokens, con el cliente mweb (que sí pide token) y -v; solo se muestran los contadores del
+        puente y las líneas de PO tokens, sin direcciones ni tokens. (Solo aquí: la descarga real no cambia.)"""
         if youtube.localizaciones(youtube.token_acceso(), video_id, conf) is None:
             raise RuntimeError("el vídeo pedido no es un vídeo público del canal: no lo miro con yt-dlp")
         stats = {}
-        fuente._ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--skip-download", "--no-playlist",
-                       f"https://www.youtube.com/watch?v={video_id}"], timeout=90, stats_pot=stats)
-        texto = (f"yt-dlp extrajo formatos sin descargar; PO tokens pedidos: {stats.get('pedidos', 0)}, proxy quitado: "
-                 f"{stats.get('proxy_quitado', 0)}, obtenidos: {stats.get('tokens_ok', 0)}")
-        if fuente.pot_url() and stats.get("tokens_ok", 0) < 1:
-            raise RuntimeError(texto)
+        p = fuente._ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--skip-download", "--no-playlist",
+                           "--extractor-args", "youtube:player_client=mweb", "-v",
+                           f"https://www.youtube.com/watch?v={video_id}"], timeout=90, stats_pot=stats)
+        lineas = fuente.lineas_pot((p.stderr or "") + "\n" + (p.stdout or ""))
+        texto = (f"yt-dlp extrajo formatos sin descargar (mweb); pings: {stats.get('pings', 0)}, PO tokens pedidos: "
+                 f"{stats.get('pedidos', 0)}, proxy quitado: {stats.get('proxy_quitado', 0)}, obtenidos: "
+                 f"{stats.get('tokens_ok', 0)}" + (" | " + " | ".join(lineas) if lineas else " | (sin líneas [pot])"))
+        if fuente.pot_url():
+            if stats.get("pings", 0) < 1:
+                raise RuntimeError("el plugin no se cargó o no llegó al puente; " + texto)
+            if stats.get("tokens_ok", 0) < 1:
+                raise Aviso("el plugin llegó al puente, pero no se pidió u obtuvo ningún token; " + texto)
         return texto
     if video_id and parte != "edicion" and fuente.proxy():
         ok &= _probar("yt-dlp + PO token (sin descargar)", ytdlp_pot)
