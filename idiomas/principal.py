@@ -800,6 +800,22 @@ def diagnostico(conf, video_id="", parte="todo"):
         return (f"{vid}: defaultLanguage={info['default_language'] or '(vacío)'}; "
                 f"defaultAudioLanguage={info['default_audio_language'] or '(vacío)'}; localizations: {cods}")
     ok &= _probar("YouTube (localizations, solo lectura)", localizaciones)
+
+    def ytdlp_pot():
+        """Solo con un vídeo pedido que sea público y del canal: yt-dlp saca los formatos sin bajar nada, por el proxy
+        y con el puente de PO tokens; solo se muestran los contadores del puente."""
+        if youtube.localizaciones(youtube.token_acceso(), video_id, conf) is None:
+            raise RuntimeError("el vídeo pedido no es un vídeo público del canal: no lo miro con yt-dlp")
+        stats = {}
+        fuente._ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--skip-download", "--no-playlist",
+                       f"https://www.youtube.com/watch?v={video_id}"], timeout=90, stats_pot=stats)
+        texto = (f"yt-dlp extrajo formatos sin descargar; PO tokens pedidos: {stats.get('pedidos', 0)}, proxy quitado: "
+                 f"{stats.get('proxy_quitado', 0)}, obtenidos: {stats.get('tokens_ok', 0)}")
+        if fuente.pot_url() and stats.get("tokens_ok", 0) < 1:
+            raise RuntimeError(texto)
+        return texto
+    if video_id and parte != "edicion" and fuente.proxy():
+        ok &= _probar("yt-dlp + PO token (sin descargar)", ytdlp_pot)
     if parte == "todo":
         ok &= _probar("YouTube (clave de edición)", edicion)
     ok &= _probar("Telegram (solo enviar)", lambda: f"el bot llega al grupo ({entregar.comprobar_chat()})")

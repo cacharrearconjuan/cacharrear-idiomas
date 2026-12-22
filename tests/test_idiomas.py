@@ -1988,7 +1988,9 @@ class TestPotGroqYAutorreparacion(ConRed):
                 fuente._ytdlp(["x"])
             with mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": ""}):
                 fuente._ytdlp(["x"])
-        self.assertIn("youtubepot-bgutilhttp:base_url=http://100.1.2.3:4416", cmds[0])
+        arg = cmds[0][cmds[0].index("--extractor-args") + 1]
+        self.assertTrue(arg.startswith("youtubepot-bgutilhttp:base_url=http://127.0.0.1:"))   # (el puente local)
+        self.assertNotIn("100.1.2.3", arg)
         self.assertEqual(cmds[0][cmds[0].index("--proxy") + 1], "http://100.1.2.3:8888")   # (el proxy, siempre)
         self.assertNotIn("--extractor-args", cmds[1])
 
@@ -2194,6 +2196,72 @@ class TestPotToken(unittest.TestCase):
         out, _, _ = self._con(500)
         self.assertEqual(out, "HTTP 500 (EROFS: read-only file system)")
         self.assertNotIn("100.9.9.9", out)
+
+
+
+class TestPuentePot(unittest.TestCase):
+    def test_puente_quita_el_proxy_y_cuenta(self):
+        import http.server
+        import threading
+        import urllib.request
+        recibidos = []
+
+        class Falso(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _responder(self, codigo, datos):
+                self.send_response(codigo)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(datos)))
+                self.end_headers()
+                self.wfile.write(datos)
+
+            def do_GET(self):
+                recibidos.append(("GET", self.path, None))
+                self._responder(200, b'{"version": "1"}')
+
+            def do_POST(self):
+                cuerpo = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                recibidos.append(("POST", self.path, cuerpo))
+                self._responder(200, b'{"poToken": "TOK", "contentBinding": "abc"}')
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Falso)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        destino = f"http://127.0.0.1:{srv.server_address[1]}"
+        stats = {}
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with fuente._puente_pot(destino, stats) as local:
+                self.assertTrue(local.startswith("http://127.0.0.1:"))
+                self.assertNotEqual(local, destino)
+                with op.open(local + "/ping", timeout=10) as r:
+                    self.assertEqual((r.status, json.loads(r.read())), (200, {"version": "1"}))
+                pet = urllib.request.Request(local + "/get_pot", method="POST", headers={"Content-Type": "application/json"},
+                                             data=json.dumps({"content_binding": "abc",
+                                                              "proxy": "http://100.64.0.1:8888"}).encode())
+                with op.open(pet, timeout=10) as r:
+                    self.assertEqual(json.loads(r.read())["poToken"], "TOK")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(recibidos[0], ("GET", "/ping", None))
+        self.assertEqual(recibidos[1], ("POST", "/get_pot", {"content_binding": "abc"}))   # sin «proxy»
+        self.assertEqual(stats, {"pedidos": 1, "proxy_quitado": 1, "tokens_ok": 1})
+        with fuente._puente_pot("") as local:
+            self.assertEqual(local, "")
+
+    def test_puente_con_el_omv_caido_da_502(self):
+        import urllib.error
+        import urllib.request
+        stats = {}
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with fuente._puente_pot("http://127.0.0.1:9", stats) as local:
+            pet = urllib.request.Request(local + "/get_pot", method="POST", data=b'{"proxy": "x"}',
+                                         headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                op.open(pet, timeout=20)
+        self.assertEqual(ctx.exception.code, 502)
+        self.assertEqual(stats, {"pedidos": 1, "proxy_quitado": 1, "tokens_ok": 0})
 
 
 if __name__ == "__main__":
