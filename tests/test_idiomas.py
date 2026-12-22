@@ -2155,5 +2155,46 @@ class TestPotGroqYAutorreparacion(ConRed):
         shutil.rmtree(d, ignore_errors=True)
 
 
+
+class TestPotToken(unittest.TestCase):
+    def _con(self, respuesta):
+        import io
+        import urllib.error
+        import urllib.request
+        pedidas = []
+
+        class R(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Op:
+            def open(self, pet, timeout=None):
+                pedidas.append((pet.full_url, pet.get_method(), pet.data, timeout))
+                if isinstance(respuesta, int):
+                    raise urllib.error.HTTPError(pet.full_url, respuesta, "x", {},
+                                                 io.BytesIO(b'{"error": "EROFS: read-only file system"}'))
+                return R(respuesta)
+        manejadores = []
+        with mock.patch.object(urllib.request, "build_opener", lambda *h: manejadores.extend(h) or Op()), \
+                mock.patch.dict(os.environ, {"YT_POT_URL": "http://100.9.9.9:4416"}):
+            out = principal._pot_token()
+        return out, pedidas, manejadores
+
+    def test_get_pot_con_token_sin_proxy_y_sin_fugas(self):
+        out, pedidas, manejadores = self._con(b'{"poToken": "SECRETO123", "contentBinding": "x"}')
+        self.assertEqual(out, "")
+        self.assertEqual(pedidas, [("http://100.9.9.9:4416/get_pot", "POST", b"{}", 30)])
+        self.assertEqual(manejadores[0].proxies, {})                  # (directo, sin el proxy de YouTube)
+        self.assertEqual(self._con(b'{"poToken": ""}')[0], "respuesta sin poToken")
+        out, _, _ = self._con(500)
+        self.assertEqual(out, "HTTP 500 (EROFS: read-only file system)")
+        self.assertNotIn("100.9.9.9", out)
+
+
 if __name__ == "__main__":
     unittest.main()

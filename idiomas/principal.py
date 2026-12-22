@@ -656,6 +656,36 @@ def _pot_responde():
     return False
 
 
+def _pot_token():
+    """Prueba de verdad del servidor de PO tokens: POST /get_pot con {} (sin proxy en el cuerpo: el servidor sale
+    directo por la conexión de casa), directo por Tailscale y sin ProxyHandler. "" si devolvió un poToken; si no, el
+    motivo (código HTTP o tipo de error; nunca el token ni la dirección)."""
+    import urllib.error
+    import urllib.request
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    pet = urllib.request.Request(fuente.pot_url().rstrip("/") + "/get_pot", data=b"{}", method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with op.open(pet, timeout=30) as r:
+            cuerpo = r.read()
+            if r.status != 200:
+                return f"HTTP {r.status}"
+    except urllib.error.HTTPError as ex:
+        try:                                        # (el servidor dice el porqué: sin direcciones)
+            motivo = str(json.loads(ex.read() or b"{}").get("error") or "")
+        except (ValueError, AttributeError):
+            motivo = ""
+        motivo = re.sub(r"\s+", " ", red.sin_urls(motivo))[:120]
+        return f"HTTP {ex.code}" + (f" ({motivo})" if motivo else "")
+    except Exception as ex:  # noqa: BLE001  (sin el detalle: llevaría la dirección)
+        return type(ex).__name__
+    try:
+        token = (json.loads(cuerpo) or {}).get("poToken")
+    except (ValueError, AttributeError):
+        return "respuesta sin JSON"
+    return "" if isinstance(token, str) and token.strip() else "respuesta sin poToken"
+
+
 def diagnostico(conf, video_id="", parte="todo"):
     """Comprueba claves y servicios sin escribir nada. `parte`: "todo", "resto" (todo menos la clave de edición) o
     "edicion" (solo la clave de edición: en GitHub va en un paso aparte, sin yt-dlp ni edge-tts al lado)."""
@@ -688,7 +718,12 @@ def diagnostico(conf, video_id="", parte="todo"):
     ok &= proxy_ok
     if proxy_ok and fuente.pot_url():               # (no tumba el diagnóstico: sin PO token, yt-dlp sigue igual)
         if _pot_responde():
-            print("✅ PO tokens (pot-provider, puerto 4416): responde (200)")
+            fallo = _pot_token()
+            if fallo:
+                print(f"⚠️ PO tokens (pot-provider, puerto 4416): /ping 200, pero /get_pot falla ({fallo}); "
+                      "yt-dlp seguirá sin PO token")
+            else:
+                print("✅ PO tokens (pot-provider, puerto 4416): pot-provider listo (token generado)")
         else:
             print("⚠️ PO tokens (pot-provider, puerto 4416): no responde; yt-dlp seguirá sin PO token")
     ok &= _probar("Gemini (texto)", lambda: ia.pedir(conf, "JSON only.", 'Reply {"ok": 1}', max_tokens=1000,
