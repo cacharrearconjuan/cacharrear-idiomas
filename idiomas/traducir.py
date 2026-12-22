@@ -46,9 +46,15 @@ MARCADORES_ES_PT = {"también", "después", "ahora", "aquí", "versión", "confi
                     "siguiente"}
 
 
-def _palabras_glosario():
-    """Palabras de los nombres técnicos del canal (config.json → glosario_no_traducir), en minúsculas."""
+def _palabras_glosario(conf=None):
+    """Palabras de los nombres técnicos del canal (glosario_no_traducir), en minúsculas. Con `conf`, de ahí (y se
+    queda como el de esta ejecución); sin ella, el último que se dio o, si nunca, config.json (pruebas, llamadas
+    sueltas)."""
     global _GLOSARIO
+    if conf is not None:
+        g = conf.get("glosario_no_traducir") or []
+        _GLOSARIO = {w.lower() for x in g for w in str(x).split() if len(w) >= 4 or not w.islower()}
+        return _GLOSARIO
     if _GLOSARIO is None:
         import json
         import os
@@ -211,6 +217,7 @@ def metadatos(conf, titulo, descripcion, idiomas, registro=print, motivos=None):
     descripción entera (≤ 5000 bytes, el límite de YouTube), con los enlaces, los capítulos (00:00) y los hashtags
     intactos. Una llamada por idioma: con varios juntos, la respuesta podía llegar cortada. El idioma que falle se
     queda fuera (con su aviso, y su motivo en `motivos`) y los demás siguen."""
+    _palabras_glosario(conf)                        # (el glosario sale de la configuración que ya está cargada)
     out = {}
     for c in idiomas:
         try:
@@ -373,6 +380,7 @@ def revisar(conf, idioma, titulo, descripcion, actual, registro=print):
     """Revisa una traducción que ya está en YouTube (la de su doblaje automático, o una anterior). None si está
     bien o si la revisión no sale (no se toca); si tiene errores de verdad (cada uno con el trozo exacto que falla),
     {titulo, descripcion, errores} corregidos. Nunca lanza: un idioma que falla no tumba los demás."""
+    _palabras_glosario(conf)
     mal = problema(idioma, {"titulo": actual.get("title"), "descripcion": actual.get("description")}, titulo,
                    descripcion)
     if mal:                                     # (otro idioma, enlaces o capítulos rotos…): traducción nueva
@@ -478,6 +486,7 @@ def corregir_espanol(conf, lista, registro=print, resumen=None):
     base de los subtítulos en español, de las traducciones y, en YouTube, de su doblaje automático. Devuelve la lista
     con los textos corregidos; lo que no sale bien se queda como estaba (nunca falla). En `resumen` (dict), cuántas
     tandas salieron y cuántas no ("ok", "fallo")."""
+    _palabras_glosario(conf)
     sistema = ("You proofread the automatic Spanish (Spain) transcription of a tech YouTube video (PS5 scene, Windows, "
                "Fire TV, home servers). For each line fix ONLY: spelling, accents, punctuation, capitalization and "
                "misheard technical names (correct spellings: " + _glosario(conf) + "). Never change the meaning, never "
@@ -540,6 +549,7 @@ def frases(conf, lista, idioma, registro=print):
     """[texto traducido] en el mismo orden que `lista` (las frases de fuente.agrupar), en tandas
     (config.json → ia.frases_por_tanda).
     Cada frase lleva su duración: se pide que, dicha en voz alta, quepa en esos segundos."""
+    _palabras_glosario(conf)
     sistema = ("You translate Spanish voice-over lines of a tech tutorial into " + NOMBRES.get(idioma, idioma) + " for "
                "dubbing. Each line has an id and the seconds it lasts. Rules: natural spoken language, same meaning, "
                "and SHORT enough to be said aloud at a normal pace within those seconds (be concise: French and "

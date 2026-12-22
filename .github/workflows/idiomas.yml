@@ -190,7 +190,8 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m pip install -q -r requirements.txt
-          python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts bgutil-ytdlp-pot-provider
+          python -m pip install -q -U "yt-dlp[default,curl-cffi]"
+          python -m pip install -q "edge-tts==7.4.2" "bgutil-ytdlp-pot-provider==2.0.2"
       - name: Proxy solo-YouTube de casa (Tailscale)
         id: tsproxy
         continue-on-error: true
@@ -219,14 +220,31 @@ jobs:
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -m idiomas diagnostico --sin-edicion
-      # La clave de edición, en su propio paso: no está en el entorno del paso donde corren yt-dlp y edge-tts
+      - name: Salir de la tailnet
+        if: always() && steps.tsproxy.outcome == 'success'
+        run: sudo tailscale logout || true
+
+  # La clave de edición, en una máquina aparte: sin pip, ni yt-dlp, ni edge-tts, ni Tailscale; Python aislado
+  # (-B -I -S, solo biblioteca estándar) y comprobando antes que el repo no tiene nada que no sea suyo
+  diagnostico_edicion:
+    if: github.event_name == 'workflow_dispatch' && inputs.modo == 'diagnostico'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
       - name: Diagnóstico de la clave de edición
-        if: always()
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
-        run: python -m idiomas diagnostico --solo-edicion
-      - name: Salir de la tailnet
-        if: always() && steps.tsproxy.outcome == 'success'
-        run: sudo tailscale logout || true
+        run: |
+          rm -rf idiomas/__pycache__ herramientas/__pycache__
+          raros=$(git status --porcelain --ignored || true)
+          if [ -n "$raros" ]; then
+            echo "::error::El repo no está limpio: no uso la clave de edición"; echo "$raros" | cut -c1-120; exit 1
+          fi
+          python -B -I -S -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
+            diagnostico --solo-edicion

@@ -47,6 +47,10 @@ def cargar(ruta):
         if isinstance(e, dict):
             e.setdefault("vistos", [])
             e.setdefault("videos", {})
+            try:
+                ia.cuota_cargar(e)                  # (Gemini gastados hoy por otra ronda)
+            except Exception as ex:  # noqa: BLE001  (nunca deja el estado sin cargar)
+                print(f"[estado] cuota de Gemini: {type(ex).__name__}")
             return e
     except (OSError, ValueError):
         pass
@@ -54,6 +58,10 @@ def cargar(ruta):
 
 
 def guardar(e, ruta):
+    try:
+        ia.cuota_guardar(e)
+    except Exception as ex:  # noqa: BLE001
+        print(f"[estado] cuota de Gemini: {type(ex).__name__}")
     os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
     tmp = ruta + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -64,6 +72,7 @@ def guardar(e, ruta):
 def salida_github(clave, valor):
     ruta = os.environ.get("GITHUB_OUTPUT")
     if ruta:
+        valor = " ".join(str(valor).split())          # (sin saltos de línea: nada de claves inyectadas)
         with open(ruta, "a", encoding="utf-8") as f:
             f.write(f"{clave}={valor}\n")
 

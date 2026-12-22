@@ -2313,5 +2313,169 @@ class TestPuentePot(unittest.TestCase):
         return True
 
 
+
+RAIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+
+def _leer_repo(*partes):
+    with open(os.path.join(RAIZ, *partes), encoding="utf-8") as f:
+        return f.read()
+
+
+class TestMejoras22Dic(ConRed):
+    def test_clave_de_edicion_en_su_trabajo_aislado(self):
+        import yaml
+        wf = yaml.safe_load(_leer_repo(".github", "workflows", "idiomas.yml"))
+        diag = wf["jobs"]["diagnostico"]
+        aparte = wf["jobs"]["diagnostico_edicion"]
+        self.assertNotIn("YT_REFRESH_TOKEN_IDIOMAS", json.dumps(diag))
+        pasos = json.dumps(aparte["steps"])
+        self.assertIn("YT_REFRESH_TOKEN_IDIOMAS", pasos)
+        for no in ("pip install", "yt-dlp", "edge-tts", "tailscale", "instalar.sh"):
+            self.assertNotIn(no, pasos)
+        self.assertIn("python -B -I -S", pasos)
+        self.assertIn("git status --porcelain --ignored", pasos)
+        self.assertIn("rm -rf idiomas/__pycache__", pasos)
+
+    def test_estado_sh_sin_token_en_la_config_y_una_sola_cabecera(self):
+        import subprocess
+        sh_txt = _leer_repo("herramientas", "estado.sh")
+        self.assertNotIn("x-access-token:${GH_TOKEN", sh_txt)
+        self.assertIn('GIT_CONFIG_VALUE_0=""', sh_txt)
+        d = tempfile.mkdtemp()
+        remoto = os.path.join(d, "remoto.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "estado", remoto], check=True)
+        trabajo = os.path.join(d, "t")
+        os.makedirs(trabajo)
+        shutil.copytree(os.path.join(RAIZ, "herramientas"), os.path.join(trabajo, "herramientas"))
+        env = dict(os.environ, ESTADO_REMOTO=remoto, GH_TOKEN="ghs_SECRETO123")
+
+        def sh(*a):
+            return subprocess.run(["bash", "herramientas/estado.sh", *a], cwd=trabajo, env=env,
+                                  capture_output=True, text=True)
+        self.assertEqual(sh("traer").returncode, 0)
+        with open(os.path.join(trabajo, "_estado", "estado.json"), "w") as f:
+            json.dump({"a": 1}, f)
+        self.assertEqual(sh("guardar").returncode, 0)
+        config = open(os.path.join(trabajo, "_estado", ".git", "config")).read()
+        self.assertNotIn("SECRETO", config)
+        self.assertNotIn("x-access-token", config)
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_salida_github_sin_saltos_de_linea(self):
+        ruta = os.path.join(tempfile.mkdtemp(), "out")
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ruta}):
+            principal.salida_github("video", "abc\nsolo_titulos=1\r\nx")
+            principal.salida_github("vacio", "")
+        self.assertEqual(open(ruta).read(), "video=abc solo_titulos=1 x\nvacio=\n")
+
+    def test_fuente_ids_guiones_y_puente_estricto(self):
+        import http.client
+        import urllib.error
+        import urllib.request
+        with self.assertRaises(fuente.FalloFuente):
+            fuente.bajar_audio("--exec=x", tempfile.mkdtemp())
+        cmds = []
+
+        class P:
+            returncode, stdout, stderr = 0, "", ""
+        with mock.patch.object(fuente.shutil, "which", lambda x: "/usr/bin/" + x), \
+                mock.patch.object(fuente.subprocess, "run", lambda c, **k: cmds.append(c) or P()), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "http://100.1.2.3:8888", "YT_POT_URL": ""}):
+            fuente._ytdlp(["-f", "b", "https://www.youtube.com/watch?v=abcdefghijk"])
+        self.assertEqual(cmds[0][-2:], ["--", "https://www.youtube.com/watch?v=abcdefghijk"])
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with fuente._puente_pot("http://127.0.0.1:9", {}) as local:
+            with self.assertRaises(urllib.error.HTTPError) as c1:
+                op.open(local + "/otra_cosa", timeout=10)
+            con = http.client.HTTPConnection("127.0.0.1", int(local.rsplit(":", 1)[1]), timeout=10)
+            con.putrequest("POST", "/get_pot")
+            con.putheader("Content-Length", str(1024 * 1024 + 1))
+            con.endheaders()
+            codigo = con.getresponse().status
+            con.close()
+        self.assertEqual((c1.exception.code, codigo), (404, 413))
+
+    def test_versiones_fijas(self):
+        sh = _leer_repo("herramientas", "instalar.sh")
+        wf = _leer_repo(".github", "workflows", "idiomas.yml")
+        for t in (sh, wf):
+            self.assertIn('"bgutil-ytdlp-pot-provider==2.0.2"', t)
+            self.assertIn('"edge-tts==7.4.2"', t)
+            self.assertIn('-U "yt-dlp[default,curl-cffi]"', t)
+            self.assertNotRegex(t, r"-U [^\n]*(edge-tts|bgutil)")
+        self.assertNotIn("8a5c525", _leer_repo(".gitignore"))
+
+    def test_cuota_de_gemini_pasa_de_una_ronda_a_otra(self):
+        from datetime import datetime, timezone
+        d = tempfile.mkdtemp()
+        ruta = os.path.join(d, "estado.json")
+        principal.guardar({"vistos": [], "videos": {}}, ruta)
+        m = CONF["ia"]["modelos_texto"][0]
+        self.rutas["generativelanguage"] = resp(429, {"error": {"message": "Quota exceeded ... per day"}})
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g", "GROQ_API_KEY": ""}):
+            with self.assertRaises(ia.FalloIA):
+                ia.pedir(dict(CONF, ia=dict(CONF["ia"], modelos_texto=[m])), "x", "y", registro=lambda *_: None,
+                         modelos=[m])
+        self.assertIn(m, ia.CUOTA["agotados"])
+        e = principal.cargar(ruta)
+        principal.guardar(e, ruta)
+        guardado = json.load(open(ruta))["cuota_gemini"]
+        self.assertEqual(guardado, {"dia_pt": ia.dia_pt(), "agotados": [m]})
+        # Ronda nueva (otro proceso): sin pedirlo, ya sabe que está gastado
+        ia.reiniciar()
+        principal.cargar(ruta)
+        self.assertIn(m, ia.ESTADO["agotados"])
+        # Otro día de California: se olvida
+        ia.reiniciar()
+        manana = datetime(2099, 1, 1, 20, tzinfo=timezone.utc)
+        ia.cuota_cargar(json.load(open(ruta)), manana)
+        self.assertNotIn(m, ia.ESTADO["agotados"])
+        e = json.load(open(ruta))
+        ia.cuota_guardar(e, manana)
+        self.assertNotIn("cuota_gemini", e)
+        shutil.rmtree(d, ignore_errors=True)
+
+    def test_mezcla_de_cuota_gemini(self):
+        hoy = {"dia_pt": "2026-12-22", "agotados": ["a"]}
+        otro = {"dia_pt": "2026-12-22", "agotados": ["b"]}
+        ayer = {"dia_pt": "2026-12-21", "agotados": ["z"]}
+        base = {"cuota_gemini": ayer}
+        self.assertEqual(_mezclar().mezclar(base, {"cuota_gemini": hoy}, {"cuota_gemini": otro})["cuota_gemini"],
+                         {"dia_pt": "2026-12-22", "agotados": ["a", "b"]})
+        self.assertEqual(_mezclar().mezclar(base, {"cuota_gemini": hoy}, {"cuota_gemini": ayer})["cuota_gemini"], hoy)
+        self.assertEqual(_mezclar().mezclar(base, {}, {"cuota_gemini": hoy}).get("cuota_gemini"), hoy)
+        self.assertNotIn("cuota_gemini", _mezclar().mezclar({"cuota_gemini": hoy}, {}, {"cuota_gemini": hoy}))
+
+    def test_doblaje_decodifica_en_paralelo_y_coloca_en_orden(self):
+        import threading
+        hilos, juntos = set(), threading.Barrier(2, timeout=5)
+
+        def decodificar(mp3, tasa):
+            hilos.add(threading.get_ident())
+            if mp3 in ("c0.mp3", "c1.mp3"):           # (las dos primeras solo siguen si van a la vez)
+                juntos.wait()
+            return mp3 + ".wav"
+        tasa = 1000
+        frases = [{"ini": float(i), "fin": float(i) + 0.5} for i in range(8)]
+        clips = [f"c{i}.mp3" for i in range(8)]
+        with mock.patch.object(doblar, "decodificar", decodificar), \
+                mock.patch.object(doblar, "leer_wav", lambda r: (np.full(300, 0.5, dtype=np.float32), tasa)):
+            voz, avisos = doblar.mezclar(frases, clips, np.zeros(10 * tasa, dtype=np.float32), tasa, {},
+                                         registro=lambda *_: None)
+        for i in range(8):
+            self.assertAlmostEqual(float(voz[i * tasa + 10]), 0.5, places=3)
+            self.assertAlmostEqual(float(voz[i * tasa + 400]), 0.0, places=3)
+        self.assertGreater(len(hilos), 1)
+
+    def test_glosario_sale_de_conf(self):
+        conf = dict(CONF, glosario_no_traducir=["Zorblaxis Manager"])
+        with mock.patch("builtins.open", side_effect=AssertionError("no debía leer config.json")):
+            self.assertIn("zorblaxis", traducir._palabras_glosario(conf))
+            self.assertTrue(traducir._tecnica("Zorblaxis"))
+        traducir._palabras_glosario(CONF)
+        self.assertFalse(traducir._tecnica("Zorblaxis"))
+
+
 if __name__ == "__main__":
     unittest.main()

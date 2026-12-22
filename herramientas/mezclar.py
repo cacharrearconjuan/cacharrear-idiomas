@@ -34,6 +34,16 @@ def mezclar(base, mio, suyo, clave=None):
         return max(mio, suyo)
     if clave in FECHAS_MAX and isinstance(mio, str) and isinstance(suyo, str):
         return max(mio, suyo)
+    # Gemini gastados del día de California: si los dos lados son del mismo día, se juntan; si no, el más nuevo
+    if clave == "cuota_gemini" and (mio is FALTA or suyo is FALTA):
+        queda = suyo if mio is FALTA else mio
+        dia_b = str((base or {}).get("dia_pt") or "") if isinstance(base, dict) else ""
+        return queda if isinstance(queda, dict) and str(queda.get("dia_pt") or "") > dia_b else FALTA
+    if clave == "cuota_gemini" and isinstance(mio, dict) and isinstance(suyo, dict):
+        dm, ds = str(mio.get("dia_pt") or ""), str(suyo.get("dia_pt") or "")
+        if dm != ds:
+            return mio if dm > ds else suyo
+        return {"dia_pt": dm, "agotados": sorted(set(mio.get("agotados") or []) | set(suyo.get("agotados") or []))}
     # Una lista tipo conjunto que un lado borró entera cuenta como vacía (no se pierden los añadidos del otro)
     if (clave in LISTAS_CONJUNTO and (mio is FALTA or suyo is FALTA)
             and isinstance(mio if mio is not FALTA else suyo, list)):

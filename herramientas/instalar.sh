@@ -20,7 +20,9 @@ for intento in 1 2 3; do
   [ "$intento" = 3 ] && exit 1
 done
 for intento in 1 2 3; do
-  timeout 300 python -m pip install -q -U "yt-dlp[default,curl-cffi]" edge-tts bgutil-ytdlp-pot-provider && exit 0
+  # yt-dlp siempre al día (YouTube cambia a menudo); edge-tts y el plugin de PO tokens, en versiones probadas
+  timeout 300 python -m pip install -q -U "yt-dlp[default,curl-cffi]" && \
+    timeout 300 python -m pip install -q "edge-tts==7.4.2" "bgutil-ytdlp-pot-provider==2.0.2" && exit 0
   echo "pip falló (intento $intento); reintento en 20 s"
   sleep 20
 done

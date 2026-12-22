@@ -24,10 +24,56 @@ class FalloIA(Exception):
 
 
 ESTADO = {"ultima": {}, "agotados": set(), "enfria": {}, "clave_mal": False, "clave_mal_respaldo": False}
+# Modelos de Gemini sin cupo hasta mañana (día de California): pasan de una ronda a otra por estado.json
+# («cuota_gemini»), para no volver a pedirlos en cada ronda del mismo día
+CUOTA = {"dia": None, "agotados": set()}
 
 
 def reiniciar():
     ESTADO.update(ultima={}, agotados=set(), enfria={}, clave_mal=False, clave_mal_respaldo=False)
+    CUOTA.update(dia=None, agotados=set())
+
+
+def dia_pt(momento=None):
+    """El día de las cuotas de Google: se reinician a medianoche de California (las 9:00 en España)."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    return (momento or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+
+
+def _al_dia(momento=None):
+    """Los gastados son de un día de California: si ya es otro, fuera (también de los «agotados» de esta ronda)."""
+    hoy = dia_pt(momento)
+    if CUOTA["dia"] != hoy:
+        if CUOTA["dia"]:
+            ESTADO["agotados"].difference_update(CUOTA["agotados"])
+            CUOTA["agotados"].clear()
+        CUOTA["dia"] = hoy
+    return hoy
+
+
+def cuota_cargar(e, momento=None):
+    """Al cargar estado.json: los Gemini que otra ronda ya gastó hoy no se vuelven a pedir."""
+    c = (e or {}).get("cuota_gemini") if isinstance(e, dict) else None
+    c = c if isinstance(c, dict) else {}
+    if c.get("dia_pt") == _al_dia(momento):
+        nuevos = {x for x in c.get("agotados") or [] if isinstance(x, str)}
+        CUOTA["agotados"].update(nuevos)
+        ESTADO["agotados"].update(nuevos)
+
+
+def cuota_guardar(e, momento=None):
+    """Al guardar estado.json: apunta los Gemini gastados hoy (los de otro día se borran solos)."""
+    if not isinstance(e, dict):
+        return
+    hoy = _al_dia(momento)
+    c = e.get("cuota_gemini") if isinstance(e.get("cuota_gemini"), dict) else {}
+    previos = set(c.get("agotados") or []) if c.get("dia_pt") == hoy else set()
+    todos = previos | CUOTA["agotados"]
+    if todos:
+        e["cuota_gemini"] = {"dia_pt": hoy, "agotados": sorted(todos)}
+    elif "cuota_gemini" in e:
+        e.pop("cuota_gemini", None)
 
 
 def clave_respaldo():
@@ -195,6 +241,9 @@ def _cascada(conf, modelos, mensajes, max_tokens, validar, registro, motivos, ma
                 break
             if str(e).startswith("cupo del día") or "HTTP 404" in str(e):
                 ESTADO["agotados"].add(m)
+                if str(e).startswith("cupo del día") and marca_clave == "clave_mal":   # (solo Gemini, y solo el cupo)
+                    _al_dia()
+                    CUOTA["agotados"].add(m)
             elif "429" in str(e):
                 ESTADO["enfria"][m] = time.time() + 75
             elif "HTTP 503" in str(e):              # (saturado: no volver a probarlo en cada idioma)

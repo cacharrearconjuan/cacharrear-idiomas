@@ -142,14 +142,21 @@ RECORTAR = ("silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0
             "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,areverse")
 
 
-def preparar(mp3, disponible, tasa, atempo_max=1.24):
-    """(muestras, tempo) de una frase: sin silencios en los bordes y, si no cabe en `disponible` s, acelerada
-    (como mucho `atempo_max`)."""
+def decodificar(mp3, tasa):
+    """La frase en .wav mono a `tasa`, sin silencios en los bordes → ruta. No depende de las demás frases: se hace
+    en paralelo (mezclar)."""
     base = mp3 + ".wav"
     p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", mp3, "-af", RECORTAR,
                         "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", base], capture_output=True, timeout=120)
     if p.returncode or not os.path.exists(base):
         raise FalloDoblaje("ffmpeg no pudo leer una frase de la voz")
+    return base
+
+
+def preparar(mp3, disponible, tasa, atempo_max=1.24, base=None):
+    """(muestras, tempo) de una frase: sin silencios en los bordes y, si no cabe en `disponible` s, acelerada
+    (como mucho `atempo_max`). `base`: el .wav ya decodificado (si no, se decodifica aquí)."""
+    base = base or decodificar(mp3, tasa)
     x, _ = leer_wav(base)
     dur = len(x) / tasa
     tempo = 1.0
@@ -205,24 +212,35 @@ def mezclar(frases, clips, original, tasa, conf_audio, registro=print):
     libre = 0.0                                     # desde cuándo se puede empezar a hablar (fin de la anterior)
     hueco = float(conf_audio.get("hueco_min_s", 0.08))
     acelerados, retraso_max, colocados, cortadas = 0, 0.0, [], 0
-    for k, (f, mp3) in enumerate(zip(frases, clips)):
-        if not mp3:
-            continue
-        sig = frases[k + 1]["ini"] if k + 1 < len(frases) else n / tasa
-        inicio = max(f["ini"], libre)
-        x, tempo = preparar(mp3, sig - inicio - hueco, tasa, conf_audio.get("atempo_max", 1.24))
-        acelerados += tempo > 1.0
-        i = int(inicio * tasa)
-        if i >= n:
-            cortadas += 1
-            continue
-        if len(x) > n - i:
-            cortadas += 1
-            x = x[:n - i]
-        voz[i:i + len(x)] += x
-        colocados.append((inicio, inicio + len(x) / tasa))
-        libre = inicio + len(x) / tasa + 0.05
-        retraso_max = max(retraso_max, inicio - f["ini"])
+    # Decodificar y recortar silencios no depende del resto: en paralelo (a disco, no en memoria). Colocar cada
+    # frase (inicio, libre) y acelerarla si no cabe sí depende de la anterior: eso sigue en orden.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as pool:
+        futuros = {k: pool.submit(decodificar, mp3, tasa) for k, mp3 in enumerate(clips) if mp3}
+        try:
+            for k, (f, mp3) in enumerate(zip(frases, clips)):
+                if not mp3:
+                    continue
+                sig = frases[k + 1]["ini"] if k + 1 < len(frases) else n / tasa
+                inicio = max(f["ini"], libre)
+                x, tempo = preparar(mp3, sig - inicio - hueco, tasa, conf_audio.get("atempo_max", 1.24),
+                                    base=futuros[k].result())
+                acelerados += tempo > 1.0
+                i = int(inicio * tasa)
+                if i >= n:
+                    cortadas += 1
+                    continue
+                if len(x) > n - i:
+                    cortadas += 1
+                    x = x[:n - i]
+                voz[i:i + len(x)] += x
+                colocados.append((inicio, inicio + len(x) / tasa))
+                libre = inicio + len(x) / tasa + 0.05
+                retraso_max = max(retraso_max, inicio - f["ini"])
+        except BaseException:
+            for fu in futuros.values():           # (si una frase falla, no se espera a las demás)
+                fu.cancel()
+            raise
     # Cero voz en español: el original solo suena fuera de TODO lo que habla Juan (también las frases sin doblar)
     # y de todo lo que suena del doblaje (que con retraso puede caer en una pausa)
     habla = [(f["ini"], f["fin"]) for f in frases] + colocados

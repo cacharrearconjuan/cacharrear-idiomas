@@ -87,14 +87,37 @@ def _puente_pot(destino, stats=None):
             self.end_headers()
             self.wfile.write(datos)
 
+        def _ruta_valida(self):
+            if self.path.split("?")[0] in ("/ping", "/get_pot"):
+                return True
+            self.send_response(404)                 # (solo lo que usa el plugin)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
         def do_GET(self):
+            if not self._ruta_valida():
+                return
             if self.path.startswith("/ping"):           # (el plugin cargó y llegó al puente)
                 with candado:
                     stats["pings"] += 1
             self._reenviar()
 
         def do_POST(self):
-            cuerpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if not self._ruta_valida():
+                return
+            try:
+                largo = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                largo = -1
+            if not 0 <= largo <= 1024 * 1024:       # (como mucho 1 MB)
+                self.close_connection = True
+                self.send_response(413)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            cuerpo = self.rfile.read(largo)
             try:
                 datos = json.loads(cuerpo or b"null")
             except ValueError:
@@ -146,7 +169,10 @@ def _ytdlp(args, timeout=1800, stats_pot=None):
         with _puente_pot(pot_url(), stats_pot) as pot_local:
             if pot_local:
                 cmd += ["--extractor-args", f"youtubepot-bgutilhttp:base_url={pot_local}"]
-            p = subprocess.run(cmd + list(args), capture_output=True, text=True, timeout=timeout)
+            args = list(args)
+            if args and args[-1].startswith("https://"):   # (la dirección, tras «--»: nunca se lee como opción)
+                args = args[:-1] + ["--", args[-1]]
+            p = subprocess.run(cmd + args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:            # (sin el comando: lleva el proxy, el PO token y el vídeo)
         raise FalloFuente("tiempo agotado en yt-dlp") from None
     if p.returncode:
@@ -160,6 +186,8 @@ def bajar_audio(yt_id, carpeta):
     """El audio original del vídeo (solo audio, hasta 128 kbit/s) → ruta del archivo. Si YouTube no da el audio
     aparte (SABR, PO token), el formato 18 o un 360p como mucho, y nunca más de 250 MB: todo sale por la conexión
     de casa."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", str(yt_id or "")):
+        raise FalloFuente("eso no es un id de vídeo de YouTube")
     _ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--max-filesize", "250M", "--no-playlist",
             "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
     hechos = [x for x in glob.glob(os.path.join(carpeta, "original.*")) if not x.endswith((".part", ".ytdl"))]

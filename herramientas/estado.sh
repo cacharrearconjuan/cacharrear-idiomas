@@ -7,7 +7,17 @@
 set -euo pipefail
 MAX_INTENTOS=10
 [ "${2:-}" = "rapido" ] && MAX_INTENTOS=3
-REMOTO="${ESTADO_REMOTO:-https://x-access-token:${GH_TOKEN:-}@github.com/${GITHUB_REPOSITORY:-}.git}"   # (ESTADO_REMOTO: solo para pruebas)
+REMOTO="${ESTADO_REMOTO:-https://github.com/${GITHUB_REPOSITORY:-}.git}"   # (ESTADO_REMOTO: solo para pruebas)
+# El token va en una cabecera solo por variables de entorno de esta orden: ni en la dirección del remoto, ni en
+# _estado/.git/config, ni en los argumentos de los procesos. El primer valor vacío borra la cabecera que deja
+# actions/checkout en .git/config: con dos «Authorization» GitHub rechaza la petición (código 128).
+if [ -n "${GH_TOKEN:-}" ]; then
+  export GIT_CONFIG_COUNT=2
+  export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0=""
+  export GIT_CONFIG_KEY_1="http.https://github.com/.extraheader"
+  GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+  export GIT_CONFIG_VALUE_1
+fi
 # Que git nunca se quede colgado 5 minutos (pasó 3 veces el 18-dic): corta si va a menos de 1 kB/s
 # durante 20 s, y cada orden tiene además su propio tope.
 export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=20 GIT_TERMINAL_PROMPT=0
