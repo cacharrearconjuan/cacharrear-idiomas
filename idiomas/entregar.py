@@ -135,7 +135,7 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
     API). Los audios y el texto que no se pudo subir solo (.srt, LEEME) van juntos en un ZIP (o varios de ≤ 48 MB).
     Si faltaron títulos o subtítulos, dice cómo relanzar solo eso (`idiomas=…`, y `solo_titulos=sí` si solo faltan
     títulos; en vídeos públicos la ronda lo reintenta sola). `oculto`: vídeo en Oculto (sin paquete en GitHub;
-    recuerda pasarlo a Programado)."""
+    recuerda pasarlo a Programado; si solo se pidieron títulos, dice en cambio que el resto se hará al publicarse)."""
     nombres = {c: x["nombre"] for c, x in conf["idiomas"].items()}
     studio = f"https://studio.youtube.com/video/{info['id']}/translations"
     tope = float(conf.get("telegram_max_mb", 48)) * 1024 * 1024
@@ -193,7 +193,11 @@ def enviar(info, conf, salida, hecho, enlace_artefacto="", avisos=(), oculto=Fal
     elif sin_titulo:
         lineas += ["", f"🔁 Para completar solo los títulos que faltaron (sin bajar audio): idiomas={','.join(sorted(set(sin_titulo)))}"
                    " · solo_titulos=sí"]
-    if oculto:
+    if oculto and info.get("solo_titulos"):         # (programado, privado, estreno u oculto: solo sus títulos)
+        lineas.append("🔒 Solo títulos y descripciones: la visibilidad del vídeo sigue como estaba." + (
+            "" if info.get("completo_antes") else
+            " Cuando se publique, la ronda hará sola el resto (español, subtítulos, doblaje y capítulos)."))
+    elif oculto:
         lineas.append("🔒 Vídeo en Oculto: cuando subas los audios en Studio, ya puedes pasarlo a Programado.")
     if avisos:
         lineas += [""] + [f"⚠️ {a}" for a in avisos]

@@ -18,6 +18,8 @@ import wave
 
 import numpy as np
 
+from . import red
+
 TTS = None          # pruebas: función(texto, voz, ruta_mp3) que deja el mp3; si no, edge-tts
 
 
@@ -147,7 +149,8 @@ def decodificar(mp3, tasa):
     en paralelo (mezclar)."""
     base = mp3 + ".wav"
     p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", mp3, "-af", RECORTAR,
-                        "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", base], capture_output=True, timeout=120)
+                        "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", base], capture_output=True, timeout=120,
+                       env=red.entorno_minimo())
     if p.returncode or not os.path.exists(base):
         raise FalloDoblaje("ffmpeg no pudo leer una frase de la voz")
     return base
@@ -166,7 +169,7 @@ def preparar(mp3, disponible, tasa, atempo_max=1.24, base=None):
         rapido = mp3 + ".r.wav"
         p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", base, "-af",
                             f"atempo={tempo:.3f}", "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", rapido],
-                           capture_output=True, timeout=120)
+                           capture_output=True, timeout=120, env=red.entorno_minimo())
         if p.returncode == 0 and os.path.exists(rapido):
             x, _ = leer_wav(rapido)
         else:
@@ -268,7 +271,8 @@ def exportar(muestras, tasa, salida, bitrate="64k"):
         escribir_wav(tmp, muestras, tasa)
         p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", tmp, "-af",
                             "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000", "-c:a", "aac", "-b:a", bitrate,
-                            "-movflags", "+faststart", salida], capture_output=True, text=True, timeout=1800)
+                            "-movflags", "+faststart", salida], capture_output=True, text=True, timeout=1800,
+                           env=red.entorno_minimo())
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

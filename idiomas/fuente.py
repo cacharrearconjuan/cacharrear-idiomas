@@ -172,7 +172,8 @@ def _ytdlp(args, timeout=1800, stats_pot=None):
             args = list(args)
             if args and args[-1].startswith("https://"):   # (la dirección, tras «--»: nunca se lee como opción)
                 args = args[:-1] + ["--", args[-1]]
-            p = subprocess.run(cmd + args, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(cmd + args, capture_output=True, text=True, timeout=timeout,
+                               env=red.entorno_minimo())
     except subprocess.TimeoutExpired:            # (sin el comando: lleva el proxy, el PO token y el vídeo)
         raise FalloFuente("tiempo agotado en yt-dlp") from None
     if p.returncode:
@@ -221,7 +222,7 @@ def a_wav(entrada, salida, tasa=24000):
     try:
         p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", entrada, "-vn",
                             "-ac", "1", "-ar", str(tasa), "-c:a", "pcm_s16le", salida], capture_output=True,
-                           text=True, timeout=1800)
+                           text=True, timeout=1800, env=red.entorno_minimo())
     except subprocess.TimeoutExpired:
         raise FalloFuente("tiempo agotado en ffmpeg (WAV)") from None
     if p.returncode or not os.path.exists(salida):
@@ -241,7 +242,7 @@ def _multipart(campos, archivo):
 
 def _duracion(archivo):
     p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", archivo],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, env=red.entorno_minimo())
     try:
         return float(p.stdout.strip())
     except ValueError:
@@ -278,7 +279,7 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
         p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", audio, "-vn",
                             "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "segment", "-segment_time",
                             str(trozo_s), "-reset_timestamps", "1", os.path.join(carpeta, "voz_%03d.mp3")],
-                           capture_output=True, text=True, timeout=1800)
+                           capture_output=True, text=True, timeout=1800, env=red.entorno_minimo())
     except subprocess.TimeoutExpired:
         raise FalloFuente("tiempo agotado preparando el audio para la transcripción") from None
     trozos = sorted(glob.glob(os.path.join(carpeta, "voz_*.mp3")))
