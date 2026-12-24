@@ -1,0 +1,6 @@
+# Versiones de partida. Tras cambiarlas, con Python 3.12:
+#   pip install pip-tools && pip-compile --generate-hashes --strip-extras --no-annotate requirements.in
+# (yt-dlp no está aquí: herramientas/instalar.sh pone siempre la última, porque YouTube cambia a menudo)
+numpy>=1.26
+edge-tts==7.4.2
+bgutil-ytdlp-pot-provider==2.0.2

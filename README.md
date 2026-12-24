@@ -49,7 +49,8 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    - si no cabe, se acelera como mucho ×1,24 y, si aun así no cabe, la siguiente espera en vez de pisarse;
    - del audio original solo se oyen las pausas sin voz de más de 1,5 s (nunca la voz en español debajo);
    - -14 LUFS, AAC mono a 48 kHz: 64 kbit/s, o 48 kbit/s si el vídeo pasa de 1 h (para que quepa en Telegram).
-5. **Publicar** (paso aparte, el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
+5. **Publicar** (trabajo aparte, en una máquina limpia donde no se instala nada: el único que ve la clave de edición; lo
+   preparado le llega cifrado, `idiomas/paquete.py`): sube a YouTube los títulos, descripciones y
    subtítulos de francés, chino e hindi. Blindajes: solo cuatro peticiones permitidas y siempre sobre ese vídeo
    (nunca borrar, nunca tocar el título original, la privacidad ni otra cosa); antes de escribir, comprueba que
    el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas
@@ -98,7 +99,7 @@ Actions → **idiomas** → *Run workflow*:
 ### Preparar un vídeo antes de programarlo
 
 Tienes dos opciones, ambas en **modo discreto** (ni su id ni su título salen en el registro de Actions con
-`::add-mask::`, ni en la rama `estado`, ni hay artefacto en GitHub; en «vistos» se guarda solo una huella HMAC,
+`::add-mask::`, ni en la rama `estado`; a GitHub solo va, 1 día, el paquete cifrado entre los dos trabajos; en «vistos» se guarda solo una huella HMAC,
 y solo si algo quedó subido a YouTube: `h:…` si se hizo entero, para que la ronda no lo repita al publicarse, o `t:…` si
 solo tiene los títulos o la cuota de YouTube lo dejó a medias, para que al publicarse la ronda haga el resto):
 
@@ -125,7 +126,11 @@ Un vídeo privado o ya programado sin `solo_titulos` se rechaza (avisa de ponerl
   exclusivamente con `solo_titulos: true`). En el estado y los registros no hay nada de vídeos privados u ocultos,
   ni direcciones de googlevideo, ni la IP de casa (`::add-mask::`, `sin_urls`), ni claves.
 - Sin cookies de YouTube en la nube. Acciones fijadas por SHA y permisos mínimos; los secretos solo en los pasos
-  que los usan; yt-dlp y ffmpeg arrancan con un entorno mínimo, sin ninguno.
+  que los usan; yt-dlp y ffmpeg arrancan con un entorno mínimo, sin ninguno. La clave de edición solo está en los
+  trabajos `publicar` y `diagnostico_edicion`, que no instalan nada.
+- Las librerías de Python van con versión y hash (`requirements.txt`, que sale de `requirements.in`); solo yt-dlp y lo
+  suyo se instalan siempre en su última versión, porque YouTube cambia a menudo.
+- Si pides a mano un vídeo antes de que lo vea la ronda, esta no lo repite; si solo pediste una parte, hace el resto.
 - Lo que se escribe a mano al lanzar el workflow (vídeo, idiomas) lo lee Python del propio evento
   (`GITHUB_EVENT_PATH`), nunca de `env:`, porque Actions enseña el `env:` de cada paso en el registro público.
   A los pasos siguientes solo pasa un id ya comprobado (público y del canal) o «_oculto».

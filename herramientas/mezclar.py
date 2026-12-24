@@ -6,7 +6,7 @@ pedido a mano, por ejemplo).
 
 base = lo que había al empezar; mio = lo que deja este trabajo; suyo = lo que hay ahora en la rama.
 Gana el lado que cambió algo. Si cambiaron los dos: los diccionarios se mezclan por clave; «vistos», «idiomas»,
-«doblados», «titulos», «subtitulos», «espanol» y «corregidos» se juntan (sin orden); «actualizado», «desde» y
+«doblados», «revisados», «titulos», «subtitulos», «espanol» y «corregidos» se juntan (sin orden); «actualizado», «desde» y
 «pausa_descarga_hasta» se quedan con la fecha más reciente; «intentos», con el mayor. Un vídeo que uno de los dos
 dejó «hecho» (y no lo estaba) sigue hecho, sin error ni reintento pendiente; pero si ya estaba hecho y este trabajo
 lo está rehaciendo a mano, no se le pisa. Si dos trabajos reservan el mismo vídeo a la vez («procesando», cada uno
@@ -21,7 +21,7 @@ FALTA = object()
 
 MONOTONOS = {"intentos"}   # contadores que solo crecen: gana el mayor
 FECHAS_MAX = {"actualizado", "desde", "pausa_descarga_hasta"}   # fechas ISO que solo avanzan
-LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "titulos", "subtitulos", "espanol", "corregidos",
+LISTAS_CONJUNTO = {"vistos", "idiomas", "doblados", "revisados", "titulos", "subtitulos", "espanol", "corregidos",
                    "espanol_ya_estaba", "subtitulos_ya_estaban"}   # sin orden: se suman
 
 

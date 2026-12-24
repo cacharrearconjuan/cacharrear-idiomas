@@ -3327,11 +3327,322 @@ class TestTanda1(ConRed):
                     self.assertIs(p["with"]["persist-credentials"], False)
                 if "estado.sh" in str(p.get("run", "")):         # (se identifica solo: necesita el token)
                     self.assertEqual(p["env"]["GH_TOKEN"], "${{ github.token }}")
-        self.assertEqual(salidas, 3)
+        self.assertEqual(salidas, 4)
         # Los pasos caben en el trabajo con margen, y un trabajo vivo nunca se da por muerto
         pasos = sum(p.get("timeout-minutes", 0) for p in ronda["steps"])
         self.assertGreaterEqual(ronda["timeout-minutes"], pasos + 20)
         self.assertGreater(principal.MUERTO_MIN, ronda["timeout-minutes"])
+
+
+class TestTanda2(ConRed):
+    """Publicar en otra máquina con el paquete cifrado, vídeos pedidos antes que la ronda y redirecciones."""
+    VID = "manual00001"
+
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.ruta = os.path.join(self.d, "estado.json")
+        p = mock.patch.dict(os.environ, dict(TestTanda1.ENV, GITHUB_RUN_ID="77"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _carpeta(self, **archivos):
+        c = tempfile.mkdtemp(dir=self.d)
+        for n, t in dict({"publicar.json": b'{"id": "x"}'}, **archivos).items():
+            with open(os.path.join(c, n), "wb") as f:
+                f.write(t)
+        return c
+
+    # --- paquete cifrado --------------------------------------------------------------------------------------
+    def test_paquete_va_y_vuelve_cifrado(self):
+        from idiomas import paquete
+        grande = os.urandom(paquete.BLOQUE + 12345)
+        c = self._carpeta(**{"audio_zh-CN.m4a": grande, "subtitulos_fr.srt": "Título secreto".encode(),
+                             "titulos_y_descripciones.json": b"{}", "LEEME_SUBIR.txt": b"", "otro.bin": b"no va"})
+        arch, sal = os.path.join(self.d, "p.bin"), os.path.join(self.d, "sal")
+        paquete.cerrar(c, arch, "_oculto")
+        with open(arch, "rb") as f:
+            datos = f.read()
+        for claro in ("secreto", "publicar.json", "audio_", "zh-CN"):
+            self.assertNotIn(claro.encode(), datos)
+        self.assertNotIn(grande[:64], datos)
+        self.assertEqual((len(datos) - 54) % paquete.RELLENO, 0)  # (el tamaño exacto tampoco se ve)
+        os.makedirs(sal)
+        open(os.path.join(sal, "resto_de_antes"), "w").close()
+        paquete.abrir(arch, sal, "_oculto")
+        self.assertEqual(sorted(os.listdir(sal)), ["LEEME_SUBIR.txt", "audio_zh-CN.m4a", "publicar.json",
+                                                   "subtitulos_fr.srt", "titulos_y_descripciones.json"])
+        with open(os.path.join(sal, "audio_zh-CN.m4a"), "rb") as f:
+            self.assertEqual(f.read(), grande)
+        paquete.cerrar(c, arch + "2", "_oculto")                 # dos veces lo mismo: distinto
+        with open(arch + "2", "rb") as f:
+            self.assertNotEqual(f.read()[54:200], datos[54:200])
+
+    def test_paquete_tocado_o_de_otro_sitio_no_se_abre(self):
+        from idiomas import paquete
+        arch, sal = os.path.join(self.d, "p.bin"), os.path.join(self.d, "sal")
+        paquete.cerrar(self._carpeta(), arch, self.VID)
+        with open(arch, "rb") as f:
+            bueno = f.read()
+
+        def falla(datos=bueno, contexto=self.VID, **env):
+            with open(arch, "wb") as f:
+                f.write(datos)
+            with mock.patch.dict(os.environ, env), self.assertRaises(paquete.FalloPaquete):
+                paquete.abrir(arch, sal, contexto)
+            self.assertFalse(os.path.exists(sal))                # ni se crea la carpeta
+        for k in (0, 6, 21, 22, 53, 54, 60, len(bueno) - 1):     # cabecera, nonce, firma y contenido
+            falla(bueno[:k] + bytes([bueno[k] ^ 1]) + bueno[k + 1:])
+        for k in (0, 5, 30, 54, len(bueno) - 1):
+            falla(bueno[:k])
+        falla(bueno + b"x")
+        falla(contexto="_oculto")
+        falla(GITHUB_RUN_ID="78")
+        falla(YT_CLIENT_SECRET="otra")
+        falla(YT_CLIENT_SECRET="")
+        os.remove(arch)
+        with self.assertRaises(paquete.FalloPaquete):
+            paquete.abrir(arch, sal, self.VID)
+
+    def test_paquete_bien_firmado_con_nombres_raros_no_escribe_nada(self):
+        from idiomas import paquete                             # (la otra máquina, comprometida, tiene la clave)
+        arch, sal = os.path.join(self.d, "p.bin"), os.path.join(self.d, "a", "sal")
+        os.makedirs(os.path.dirname(sal))
+        libre = __import__("re").compile(r".*", __import__("re").S)
+        for nombre in ("../fuera.srt", "/tmp/x.srt", "idiomas.py", "subtitulos_../x.srt", "publicar.json\n",
+                       "audio_fr.m4a/../../x"):
+            c = json.dumps([["publicar.json", 2], [nombre, 2]]).encode()
+            claro = len(c).to_bytes(4, "big") + c + b"{}xx"
+            nonce = os.urandom(16)
+            cif = paquete._flujo(paquete._clave(b"cifrado"), nonce, claro)
+            with open(arch, "wb") as f:
+                f.write(paquete.MAGIA + nonce + paquete._firma(nonce, cif, self.VID) + cif)
+            with self.assertRaises(paquete.FalloPaquete, msg=nombre):
+                paquete.abrir(arch, sal, self.VID)
+            self.assertEqual(os.listdir(os.path.dirname(sal)), [])
+        with mock.patch.object(paquete, "NOMBRES", libre):       # (y un tamaño que se sale, tampoco)
+            c = json.dumps([["publicar.json", 99999999]]).encode()
+            cif = paquete._flujo(paquete._clave(b"cifrado"), nonce, len(c).to_bytes(4, "big") + c)
+            with open(arch, "wb") as f:
+                f.write(paquete.MAGIA + nonce + paquete._firma(nonce, cif, self.VID) + cif)
+            with self.assertRaises(paquete.FalloPaquete):
+                paquete.abrir(arch, sal, self.VID)
+
+    def _cli(self, *args, evento=None):
+        from idiomas import __main__ as cli
+        import io
+        from contextlib import redirect_stdout
+        ev, gh = os.path.join(self.d, "ev.json"), os.path.join(self.d, "gh")
+        with open(ev, "w", encoding="utf-8") as f:
+            json.dump({"inputs": evento or {}}, f)
+        open(gh, "w").close()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": ev, "GITHUB_OUTPUT": gh}), redirect_stdout(buf), \
+                mock.patch.object(sys, "argv", ["idiomas", *args]), self.assertRaises(SystemExit) as c:
+            cli.main()
+        with open(gh, encoding="utf-8") as f:
+            return c.exception.code, f.read(), buf.getvalue()
+
+    def test_de_una_maquina_a_otra_con_un_programado(self):
+        m1, m2 = os.path.join(self.d, "m1"), os.path.join(self.d, "m2")
+        titulo, textos, puts = "Título Privado Muy Secreto", [], []
+        principal.guardar({"desde": "x", "vistos": [], "videos": {}}, self.ruta)
+        evento = {"modo": "procesar", "video": self.VID, "idiomas": "en", "solo_titulos": True}
+        v = video(id=self.VID, titulo=titulo, privacidad="private")
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, i: [v]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: {
+                    "en": {"titulo": "Secret EN", "descripcion": "D"}}):
+            cod, gh, std = self._cli("procesar", "--video=_oculto", f"--estado={self.ruta}", f"--trabajo={m1}",
+                                     f"--paquete={m1}/paquete.bin", "--a-mano", "--solo-titulos", evento=evento)
+        self.assertEqual((cod, gh), (0, "paquete=1\n"))
+        self.assertEqual(os.listdir(os.path.join(m1, "salida")), [])     # en claro no queda nada
+        # A la otra solo llega el archivo cifrado
+        os.makedirs(m2)
+        shutil.copy(os.path.join(m1, "paquete.bin"), m2)
+        self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+
+        def videos_(url, cab, datos, metodo):
+            if metodo == "PUT":
+                puts.append(json.loads(datos)["localizations"])
+                return resp(200, {"localizations": puts[-1]})
+            return resp(200, {"items": [{"id": self.VID, "snippet": {"channelId": CONF["canal_id"], "title": titulo,
+                                                                    "defaultLanguage": "es-ES"},
+                                         "status": {"privacyStatus": "private"}, "localizations": {}}]})
+        self.rutas["/videos?"] = videos_
+        arg = ("publicar", "--video=_oculto", f"--estado={self.ruta}", f"--trabajo={m2}", f"--paquete={m2}/paquete.bin")
+        with mock.patch.object(entregar, "mandar", lambda t, **k: textos.append(t) or True):
+            cod, _, std = self._cli(*arg, evento=evento)
+            self.assertEqual(cod, 0)
+            self.assertEqual(puts, [{"en": {"title": "Secret EN", "description": "D"}}])
+            self.assertIn(titulo, textos[0])
+            self.assertNotIn(titulo, std)
+            self.assertEqual(principal.cargar(self.ruta)["vistos"], [principal.huella_id(self.VID, solo_titulos=True)])
+            # Sin paquete (no llegó): lo dice y no publica
+            os.remove(os.path.join(m2, "paquete.bin"))
+            cod, _, _ = self._cli(*arg, evento=evento)
+            self.assertEqual((cod, len(puts)), (1, 1))
+            self.assertIn("Pídelo otra vez", textos[-1])
+            # De uno público, además, la ronda lo reintenta
+            e = principal.cargar(self.ruta)
+            e["videos"][self.VID] = {"estado": "preparado", "intentos": 1, "titulo": "T"}
+            principal.guardar(e, self.ruta)
+            cod, _, _ = self._cli("publicar", f"--video={self.VID}", f"--estado={self.ruta}", f"--trabajo={m2}",
+                                  f"--paquete={m2}/paquete.bin")
+            self.assertEqual((cod, len(puts)), (1, 1))
+            self.assertEqual(principal.cargar(self.ruta)["videos"][self.VID]["estado"], "esperando")
+
+    def test_workflow_la_clave_de_edicion_en_una_maquina_sin_instalar_nada(self):
+        import yaml
+        wf = yaml.safe_load(_leer_repo(".github", "workflows", "idiomas.yml"))
+        con_clave = {j for j, d in wf["jobs"].items() if "YT_REFRESH_TOKEN_IDIOMAS" in json.dumps(d)}
+        self.assertEqual(con_clave, {"publicar", "diagnostico_edicion"})
+        pub, ronda = wf["jobs"]["publicar"], wf["jobs"]["ronda"]
+        pasos = json.dumps(pub["steps"], ensure_ascii=False)
+        for no in ("pip", "yt-dlp", "edge-tts", "tailscale", "instalar.sh", "ffmpeg", "actions/cache", "GEMINI", "GROQ"):
+            self.assertNotIn(no, pasos)
+        self.assertIn("python -B -I -S", pasos)
+        self.assertIn("git status --porcelain --ignored", pasos)
+        self.assertEqual((pub["needs"], pub["concurrency"]["queue"]), ("ronda", "max"))
+        self.assertIn("needs.ronda.outputs.paquete == '1'", pub["if"])
+        self.assertGreaterEqual(pub["timeout-minutes"], sum(p.get("timeout-minutes", 0) for p in pub["steps"]) + 15)
+        # Lo que recibe se decide antes de instalar nada; con «cache: pip» y nada instalado, setup-python falla
+        nombres = [p.get("name") or p["uses"].split("@")[0] for p in ronda["steps"]]
+        toca = nombres.index("Qué vídeo toca")
+        self.assertLess(toca, nombres.index("actions/setup-python"))
+        for p in ronda["steps"][toca + 1:]:
+            if "pip" in json.dumps(p) and p.get("name") != "Español, títulos, subtítulos y doblaje":
+                self.assertIn("steps.toca.outputs.video != ''", p["if"])
+        self.assertIn("python3 -B -I -S", ronda["steps"][toca]["run"])
+        # El único artefacto sin cifrar es el de los vídeos públicos
+        subidas = [p for j in wf["jobs"].values() for p in j["steps"] if "upload-artifact@" in str(p.get("uses"))]
+        self.assertEqual([p["with"]["path"] for p in subidas], ["trabajo/paquete.bin",
+                                                               "trabajo/salida/${{ needs.ronda.outputs.video }}/"])
+        self.assertIn("needs.ronda.outputs.oculto != '1'", subidas[1]["if"])
+
+    def test_toca_y_publicar_arrancan_solo_con_la_biblioteca_estandar(self):
+        r = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", "import sys; sys.path.insert(0, '.'); "
+                            "from idiomas import __main__, paquete, principal; print(principal.vuelta_cuota().minute, "
+                            "'numpy' in sys.modules)"], cwd=RAIZ, capture_output=True, text=True)
+        self.assertEqual(r.stdout.split(), ["5", "False"], r.stderr)
+
+    def test_librerias_fijadas_con_hash(self):
+        import re
+        bloques = re.split(r"\n(?=[a-z])", re.sub(r"(?m)^\s*#.*\n", "", _leer_repo("requirements.txt")).strip())
+        self.assertGreaterEqual(len(bloques), 3)
+        for b in bloques:
+            self.assertRegex(b, r"^[a-z0-9-]+==[\w.]+ ")
+            self.assertIn("--hash=sha256:", b)
+        nombres = {b.split("==")[0]: b.split("==")[1].split()[0] for b in bloques}
+        self.assertEqual((nombres["edge-tts"], nombres["bgutil-ytdlp-pot-provider"]), ("7.4.2", "2.0.2"))
+        self.assertIn("numpy", nombres)
+
+    # --- pedido a mano antes de que lo vea la ronda -----------------------------------------------------------
+    def _mirar(self, **k):
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "subidas", lambda a, n: (CONF["canal_id"], [video(id=self.VID, **k)])):
+            return principal.mirar(CONF, self.ruta, lambda *_: None)
+
+    def _con(self, **x):
+        principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {self.VID: dict(
+            {"titulo": "T", "publicado": "2026-12-20T10:00:00Z", "intentos": 1,
+             "actualizado": principal.iso(principal.ahora())}, **x)}}, self.ruta)
+
+    def test_la_ronda_no_repite_lo_pedido_a_mano(self):
+        todo = sorted(list(CONF["idiomas"]) + ["es"])
+        self._con(estado="hecho", revisados=todo, en_youtube={"espanol": ["es"]})
+        self.assertEqual(self._mirar(), "")
+        e = principal.cargar(self.ruta)
+        self.assertEqual((e["videos"][self.VID]["estado"], e["vistos"]), ("hecho", [self.VID]))
+        # En marcha en el otro trabajo: ni lo pisa ni lo da por visto todavía
+        self._con(estado="procesando", trabajo_id="otro")
+        self.assertEqual(self._mirar(), "")
+        e = principal.cargar(self.ruta)
+        self.assertEqual((e["videos"][self.VID]["trabajo_id"], e["vistos"]), ("otro", []))
+        # Esperando su reintento: conserva la hora y los intentos
+        self._con(estado="esperando", intentos=2, reintentar_en="2099-01-01T00:00:00Z", pendientes_titulos=["en"])
+        self.assertEqual(self._mirar(), "")
+        x = principal.cargar(self.ruta)["videos"][self.VID]
+        self.assertEqual((x["intentos"], x["pendientes_titulos"]), (2, ["en"]))
+        self._con(estado="descartado")
+        self.assertEqual(self._mirar(), "")
+
+    def test_si_solo_se_pidio_una_parte_la_ronda_hace_el_resto(self):
+        for revisados in (["ar", "en", "pt-BR"], ["es", "fr"], []):
+            self._con(estado="hecho", error="x", revisados=revisados, en_youtube={"titulos": ["en"]}, doblados=["fr"])
+            self.assertEqual(self._mirar(), self.VID)
+            e = principal.cargar(self.ruta)
+            x = e["videos"][self.VID]
+            self.assertEqual((x["estado"], x["intentos"], x["en_youtube"]), ("pendiente", 0, {"titulos": ["en"]}))
+            self.assertNotIn("error", x)
+            self.assertEqual(e["vistos"], [self.VID])
+
+    def test_procesar_apunta_lo_que_deja_hecho(self):
+        principal.guardar({"desde": "x", "vistos": [], "videos": {}}, self.ruta)
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, i: [video(id=self.VID)]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: {
+                    k: {"titulo": "T", "descripcion": "D"} for k in idi}):
+            self.assertTrue(principal.procesar(CONF, self.ruta, self.VID, self.d, a_mano=True, forzar_solo_titulos=True,
+                                               registro=lambda *_: None))
+        self.assertEqual(principal.cargar(self.ruta)["videos"][self.VID]["revisados"], ["ar", "en", "pt-BR"])
+        # Entero (reutiliza el montaje de TestTanda1): todos y el español
+        t = TestTanda1("test_mensaje_de_solo_titulos_en_un_programado")
+        t.VID, t.ruta, t.trabajo = self.VID, self.ruta, self.d
+        principal.guardar({"desde": "x", "vistos": [], "videos": {}}, self.ruta)
+        segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
+        t._procesar(segs, {}, [], [], lambda *a, **k: ("", []))
+        x = principal.cargar(self.ruta)["videos"][self.VID]
+        self.assertTrue(principal._hecho_entero(x, CONF))
+        self.assertIn("es", x["revisados"])
+
+    # --- redirecciones y vídeo borrado ------------------------------------------------------------------------
+    def test_redireccion_a_otro_servidor_sin_claves(self):
+        import http.server
+        import threading
+        vistos = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                vistos[(self.server.server_port, self.path)] = dict(self.headers)
+                otro = {"/dentro": "/fin", "/fuera": f"http://127.0.0.1:{b.server_port}/fin"}.get(self.path)
+                self.send_response(302 if otro else 200)
+                if otro:
+                    self.send_header("Location", otro)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        a, b = (http.server.HTTPServer(("127.0.0.1", 0), H) for _ in range(2))
+        for s in (a, b):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        cab = {"Authorization": "Bearer secreto", "x-goog-api-key": "secreto", "X-Otra": "sí"}
+        with mock.patch.object(red, "FALSO", None), mock.patch.dict(os.environ, {"no_proxy": "*"}):
+            for camino in ("/dentro", "/fuera"):
+                self.assertEqual(red.pedir(f"http://127.0.0.1:{a.server_port}{camino}", cabeceras=cab).status, 200)
+        self.assertEqual(vistos[(a.server_port, "/fin")]["Authorization"], "Bearer secreto")   # el mismo: sí
+        fuera = {k.lower(): v for k, v in vistos[(b.server_port, "/fin")].items()}
+        self.assertNotIn("secreto", " ".join(fuera.values()))
+        self.assertEqual(fuera["x-otra"], "sí")
+
+    def test_video_borrado_a_mitad_no_deja_paquete_publico(self):
+        principal.guardar({"desde": "x", "vistos": [self.VID], "videos": {self.VID: {"estado": "preparado"}}}, self.ruta)
+        sal = os.path.join(self.d, "salida", self.VID)
+        os.makedirs(sal)
+        with open(os.path.join(sal, "publicar.json"), "w") as f:
+            json.dump({"id": self.VID, "titulo": "T", "idiomas": ["en"], "oculto": False}, f)
+        self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+        self.rutas["/videos?"] = resp(200, {"items": []})
+        with mock.patch.object(entregar, "enviar", lambda *a, **k: self.fail("no debía entregar nada")):
+            self.assertFalse(principal.publicar(CONF, self.ruta, self.VID, self.d, registro=lambda *_: None))
+        self.assertFalse(os.path.exists(sal))
+        self.assertEqual(principal.cargar(self.ruta)["videos"], {})
 
 
 if __name__ == "__main__":

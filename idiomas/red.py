@@ -26,6 +26,26 @@ class _SinRedirecciones(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _SinClavesFuera(urllib.request.HTTPRedirectHandler):
+    """Sigue las redirecciones, pero a otro servidor (o de https a http) no le manda las claves de las cabeceras."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        nueva = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nueva is not None and _origen(nueva.full_url) != _origen(req.full_url):
+            for donde in (nueva.headers, nueva.unredirected_hdrs):
+                for k in [k for k in donde if CON_CLAVE.search(k)]:
+                    del donde[k]
+        return nueva
+
+
+CON_CLAVE = re.compile(r"authorization|cookie|token|key|secret", re.I)
+
+
+def _origen(url):
+    u = urllib.parse.urlsplit(url)
+    return u.scheme, u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme)
+
+
 def _leer_con_tope(stream, max_bytes):
     datos = stream.read(max_bytes + 1)
     if len(datos) > max_bytes:
@@ -99,8 +119,7 @@ def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None,
         return FALSO(url, c, cuerpo, metodo or ("POST" if cuerpo is not None else "GET"))
     try:
         req = urllib.request.Request(url, data=cuerpo, headers=c, method=metodo)
-        abrir = (urllib.request.urlopen if seguir_redirecciones
-                 else urllib.request.build_opener(_SinRedirecciones()).open)
+        abrir = urllib.request.build_opener(_SinClavesFuera() if seguir_redirecciones else _SinRedirecciones()).open
         with abrir(req, timeout=timeout) as f:
             b, grande = _leer_con_tope(f, max_bytes)
             if grande:

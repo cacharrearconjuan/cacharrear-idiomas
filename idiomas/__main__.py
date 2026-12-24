@@ -3,13 +3,17 @@
 Lo que se escribe a mano al lanzar el workflow (el vídeo y los idiomas) se lee del evento de GitHub
 (GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público.
 Un vídeo en Oculto pedido a mano (modo discreto) no pasa a los pasos siguientes por su id sino como «_oculto»: cada
-paso vuelve a leer el id del evento y lo enmascara (::add-mask::) antes de nada."""
+paso vuelve a leer el id del evento y lo enmascara (::add-mask::) antes de nada.
+
+`--paquete`: con «procesar», deja lo preparado en ese archivo, cifrado (paquete.py), y borra la carpeta; con «publicar»,
+lo saca de ahí. Así van en dos máquinas distintas, y la que tiene la clave de edición no instala nada."""
 import argparse
 import json
 import os
+import shutil
 import sys
 
-from . import entregar, principal, youtube
+from . import entregar, paquete, principal, youtube
 
 
 def entradas():
@@ -35,6 +39,7 @@ def main():
     a.add_argument("--idiomas", default="")
     a.add_argument("--estado", default="_estado/estado.json")
     a.add_argument("--trabajo", default="trabajo")
+    a.add_argument("--paquete", default="", help="archivo cifrado entre «procesar» y «publicar»")
     a.add_argument("--a-mano", action="store_true", help="pedido a mano: avisa si no vale y admite vídeos largos")
     a.add_argument("--solo-titulos", action="store_true", help="procesar: solo títulos y descripciones (sin audio)")
     a.add_argument("--solo-edicion", action="store_true", help="diagnóstico: solo la clave de edición")
@@ -91,8 +96,21 @@ def main():
     if not vid:
         sys.exit("falta --video (id o enlace de YouTube)")
     idiomas = x.idiomas or (ent.get("idiomas") if (x.a_mano or oculto) else "") or ""
+    contexto = "_oculto" if oculto else vid
+    salida = os.path.join(x.trabajo, "salida", contexto)
     try:
         if x.modo == "publicar":
+            if x.paquete:
+                try:
+                    paquete.abrir(x.paquete, salida, contexto)
+                except paquete.FalloPaquete as ex:   # (sin nada del vídeo: solo el porqué)
+                    print(f"[publicar] no publico nada: {ex}")
+                    if oculto:
+                        entregar.mandar("⚠️ 🌍 🔒 Preparé los idiomas del vídeo oculto, pero no he podido publicarlos: "
+                                        f"{ex}. Pídelo otra vez.")
+                    else:                           # (la ronda lo reintenta)
+                        principal._fallo(vid, x.estado, str(ex), conf, print)
+                    sys.exit(1)
             ok = principal.publicar(conf, x.estado, vid, x.trabajo, oculto=oculto, solo_titulos_cli=x.solo_titulos)
         else:
             ok = principal.procesar(conf, x.estado, vid, x.trabajo,
@@ -100,6 +118,10 @@ def main():
                                     a_mano=x.a_mano or oculto, oculto=oculto,
                                     forzar_solo_titulos=x.solo_titulos or str(ent.get("solo_titulos") or "").lower()
                                     in ("1", "true"))
+            if ok and x.paquete:
+                paquete.cerrar(salida, x.paquete, contexto)
+                shutil.rmtree(salida, ignore_errors=True)   # (en claro no queda nada en esta máquina)
+                principal.salida_github("paquete", "1")
     except Exception as ex:  # noqa: BLE001
         if not oculto:
             raise

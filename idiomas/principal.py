@@ -137,6 +137,12 @@ def huella_id(yt_id, solo_titulos=False):
     return ("t:" if solo_titulos else "h:") + firma
 
 
+def _hecho_entero(x, conf):
+    """¿Lo que se pidió a mano de este vídeo ya cubre todo lo que haría la ronda? (`revisados`: ver procesar)."""
+    todo = set(conf["idiomas"]) | ({"es"} if (conf.get("espanol") or {}).get("subir_subtitulos", True) else set())
+    return todo <= set(x.get("revisados") or [])
+
+
 def mirar(conf, ruta_estado, registro=print):
     """Apunta los vídeos largos públicos nuevos del canal y devuelve el id del que toca procesar ("" si nada).
     La primera vez solo apunta los que ya hay (el catálogo antiguo no se dobla de golpe)."""
@@ -152,15 +158,22 @@ def mirar(conf, ruta_estado, registro=print):
         # Aún privado, oculto o sin emitir: ni se apunta (cuando salga público, se verá)
         if v["privacidad"] != "public" or v["emision"] != "none":
             continue
+        # Pedido a mano antes de que lo viera la ronda: ni se pisa ni se repite. En marcha o esperando su reintento, se
+        # deja (se mirará al acabar); hecho entero o descartado, visto; hecho solo en parte, la ronda hace el resto
+        x = e["videos"].get(v["id"]) or {}
+        if x.get("estado") in ("pendiente", "procesando", "preparado", "esperando"):
+            continue
         # Ya público: su huella t:… (solo tenía los títulos) deja paso al id, y el vídeo se hace entero
         t = huella_id(v["id"], solo_titulos=True)
         con_titulos = t in e["vistos"]
-        e["vistos"] = [x for x in e["vistos"] if x != t] + [v["id"]]
+        e["vistos"] = [y for y in e["vistos"] if y != t] + [v["id"]]
         motivo = youtube.motivo_no_vale(v, conf)
-        if primera or motivo:
+        if primera or motivo or x.get("estado") == "descartado" or (
+                x.get("estado") == "hecho" and _hecho_entero(x, conf)):
             continue
-        e["videos"][v["id"]] = {"estado": "pendiente", "titulo": v["titulo"][:150], "publicado": v["publicado"],
-                                "intentos": 0, "actualizado": iso(ahora())}
+        x.pop("error", None)
+        e["videos"][v["id"]] = dict(x, estado="pendiente", titulo=v["titulo"][:150], publicado=v["publicado"],
+                                    intentos=0, actualizado=iso(ahora()))
         if con_titulos:                             # (los títulos que ya tiene no se vuelven a revisar)
             e["videos"][v["id"]]["titulos_hechos"] = True
         registro(f"[mirar] nuevo: {v['id']} «{v['titulo'][:80]}»")
@@ -600,7 +613,13 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     if not discreto:
         def final(x):
             # Si se pidió a mano solo una parte de los idiomas, se suma a lo que ya tenía (no lo pisa)
+            # («revisados»: los idiomas de los que ya se hizo todo lo que les toca; de una pasada de solo títulos, los que
+            #  no llevan más que eso)
+            hechos = [c for c in candidatos if not solo_titulos or conf["idiomas"][c].get("modo") == "titulos"]
+            if frases and not solo_titulos:
+                hechos.append("es")
             x.update(estado="preparado", actualizado=iso(ahora()),
+                     revisados=sorted(set(x.get("revisados") or []) | set(hechos)),
                      idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
                      doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
         _cambiar(ruta_estado, yt_id, final)
@@ -693,7 +712,7 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, so
             if not discreto:                        # (vídeo público: los avisos también van al registro; los de uno
                 for a in av:                        #  oculto pueden citar su texto: solo a Telegram)
                     registro(f"[publicar] aviso: {a}")
-            if any("no es público" in a or "no es del canal" in a for a in av):
+            if any(m in a for a in av for m in ("no es público", "no es del canal", "el vídeo no existe")):
                 shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
                 if discreto:
                     if permitir_privado:
