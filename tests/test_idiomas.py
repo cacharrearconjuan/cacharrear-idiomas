@@ -2610,5 +2610,183 @@ class TestSeguridadYMweb(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class TestCapitulos(unittest.TestCase):
+    def test_tiene_capitulos(self):
+        from idiomas import capitulos
+        self.assertTrue(capitulos.tiene_capitulos("Intro\n00:00 Inicio\n01:20 Tema\n03:45 Cierre\n"))
+        self.assertTrue(capitulos.tiene_capitulos("0:00 Inicio\n0:02:10 Tema\n0:05:00 Fin"))
+        self.assertTrue(capitulos.tiene_capitulos("0:00:00 Intro\n0:10:00 Paso 1\n0:20:00 Fin"))
+        self.assertFalse(capitulos.tiene_capitulos("Hoy a las 18:00 hay directo y a las 20:00 otro."))
+        self.assertFalse(capitulos.tiene_capitulos("00:00 Inicio\n01:20 Solo dos"))
+        self.assertFalse(capitulos.tiene_capitulos("00:10 Inicio tarde\n01:20 Tema\n02:30 Fin"))
+        self.assertFalse(capitulos.tiene_capitulos(""))
+
+    def test_compactar_transcripcion_muestreo_uniforme_y_horas(self):
+        from idiomas import capitulos
+        segs = [{"id": i + 1, "ini": i * 30.0, "fin": i * 30.0 + 25.0,
+                 "texto": f"marca_{i:03d} " + ("contenido " * 15)} for i in range(180)]
+        comp = capitulos.compactar_transcripcion(segs, max_chars=2000)
+        self.assertLessEqual(len(comp), 2000)
+        self.assertIn("marca_000", comp)
+        self.assertIn("marca_179", comp)
+        # También incluye contenido de la mitad del vídeo (nunca corta la segunda mitad)
+        self.assertTrue(any(f"marca_{i:03d}" in comp for i in range(60, 120)))
+        self.assertIn("[1:", comp)  # >= 3600 s → H:MM:SS
+        # Acepta tuplas (ini, fin, texto)
+        tuplas = [(0.0, 5.0, "Hola mundo"), (60.0, 65.0, "Segundo bloque")]
+        comp_t = capitulos.compactar_transcripcion(tuplas, max_chars=500)
+        self.assertIn("[00:00] Hola mundo", comp_t)
+        self.assertIn("[01:00] Segundo bloque", comp_t)
+
+    def test_validar_y_formatear_capitulos_reglas_youtube(self):
+        from idiomas import capitulos
+        texto = (
+            "Aquí tienes los capítulos:\n"
+            "- 00:05 - **Inicio rápido**\n"
+            "00:09 Demasiado cerca del primero\n"
+            "* 01:30: «Instalación & prueba»\n"
+            "02:00 Un título extremadamente largo que supera claramente el límite de sesenta y cinco caracteres permitido\n"
+            "04:58 Fuera de duración\n"
+            "Espero que te sirva."
+        )
+        caps = capitulos.validar_capitulos(texto, duracion_seg=300)
+        self.assertEqual(caps[0][0], 0)
+        self.assertEqual(caps[0][1], "Inicio rápido")
+        self.assertEqual([c[0] for c in caps], [0, 90, 120])
+        self.assertLessEqual(len(caps[2][1]), 65)
+        self.assertEqual(
+            capitulos.formatear_capitulos(caps, duracion_seg=300),
+            f"00:00 Inicio rápido\n01:30 Instalación & prueba\n02:00 {caps[2][1]}",
+        )
+        # Vídeo >= 1 h → H:MM:SS en todas las líneas
+        caps_h = [(0, "Inicio"), (65, "Paso uno"), (3665, "Final")]
+        self.assertEqual(
+            capitulos.formatear_capitulos(caps_h, duracion_seg=4000),
+            "0:00:00 Inicio\n0:01:05 Paso uno\n1:01:05 Final",
+        )
+        # Primer capítulo > 15 s → inválido
+        self.assertEqual(capitulos.validar_capitulos("00:20 Tarde\n01:00 Dos\n02:00 Tres", 300), [])
+        # Menos de 3 válidos → vacío
+        self.assertEqual(capitulos.validar_capitulos("00:00 Uno\n00:30 Dos", 300), [])
+        # Tope máximo de 12 capítulos
+        muchos = "\n".join(f"{i:02d}:00 Cap {i}" for i in range(16))
+        self.assertEqual(len(capitulos.validar_capitulos(muchos, 1200)), 12)
+
+    def test_generar_capitulos_omite_si_ya_hay_o_duracion_corta(self):
+        from idiomas import capitulos
+        segs = [{"id": 1, "ini": 0.0, "fin": 10.0, "texto": "Hola"}]
+        with mock.patch.object(ia, "pedir", side_effect=AssertionError("no debía llamar a la IA")):
+            self.assertEqual(capitulos.generar_capitulos(
+                CONF, segs, 600, descripcion="00:00 A\n01:00 B\n02:00 C"), "")
+            self.assertEqual(capitulos.generar_capitulos(CONF, segs, 90), "")
+            self.assertEqual(capitulos.generar_capitulos(CONF, [], 600), "")
+
+    def test_mandar_capitulos_html_escape_y_fallback_plano(self):
+        bloque = "00:00 Inicio <A&B>\n01:00 Paso > 2\n02:00 Fin"
+        enviados = []
+        # 1) HTML OK con escape de <, >, &
+        def falso_ok(url, cab, datos, metodo):
+            enviados.append(json.loads(datos.decode()))
+            return red.Resp(200, b'{"ok":true}')
+        with mock.patch.dict(os.environ, {"TELEGRAM_ORDENES_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), \
+                mock.patch.object(red, "FALSO", falso_ok):
+            self.assertTrue(entregar.mandar_capitulos(bloque, titulo="Video <1&2>"))
+        self.assertEqual(enviados[0]["parse_mode"], "HTML")
+        self.assertIn("<pre>00:00 Inicio &lt;A&amp;B&gt;\n01:00 Paso &gt; 2\n02:00 Fin</pre>", enviados[0]["text"])
+        self.assertIn("&lt;1&amp;2&gt;", enviados[0]["text"])
+        # 2) HTML falla (400) → fallback automático a texto plano sin <pre>
+        enviados.clear()
+        intento = {"n": 0}
+        def falso_fallback(url, cab, datos, metodo):
+            enviados.append(json.loads(datos.decode()))
+            intento["n"] += 1
+            return red.Resp(400, b'{"ok":false,"description":"can\'t parse entities"}') if intento["n"] == 1 \
+                else red.Resp(200, b'{"ok":true}')
+        with mock.patch.dict(os.environ, {"TELEGRAM_ORDENES_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), \
+                mock.patch.object(red, "FALSO", falso_fallback):
+            self.assertTrue(entregar.mandar_capitulos(bloque, titulo="Prueba"))
+        self.assertEqual(len(enviados), 2)
+        self.assertEqual(enviados[0].get("parse_mode"), "HTML")
+        self.assertNotIn("parse_mode", enviados[1])
+        self.assertNotIn("<pre>", enviados[1]["text"])
+        self.assertIn(bloque, enviados[1]["text"])
+
+    def test_procesar_capitulos_no_bloqueante_y_modo_discreto(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from idiomas import capitulos
+        d = tempfile.mkdtemp()
+        try:
+            ruta = os.path.join(d, "estado.json")
+            principal.guardar({"vistos": [], "videos": {}}, ruta)
+            v = video(id="ocultoCap01", titulo="Título Ultra Secreto", privacidad="unlisted", segundos=600)
+            v["descripcion"] = "Sin capítulos aún"
+            frases = [{"id": i + 1, "ini": float(i * 40), "fin": float(i * 40 + 10),
+                       "texto": "palabra " * 10} for i in range(6)]
+            enviados_cap, logs = [], []
+            out, err = io.StringIO(), io.StringIO()
+            bloque_secreto = "00:00 CapSecretoUno\n01:20 CapSecretoDos\n03:00 CapSecretoTres"
+            with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                    mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                    mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                    mock.patch.object(fuente, "bajar_audio", lambda *a: "a.m4a"), \
+                    mock.patch.object(fuente, "a_wav", lambda *a: "a.wav"), \
+                    mock.patch.object(fuente, "transcribir", lambda *a: []), \
+                    mock.patch.object(fuente, "agrupar", lambda *a: frases), \
+                    mock.patch.object(traducir, "corregir_espanol", lambda c, f, r, resumen=None: f), \
+                    mock.patch.object(traducir, "metadatos", lambda *a, **k: {}), \
+                    mock.patch.object(traducir, "frases", lambda *a, **k: ["ok"] * len(frases)), \
+                    mock.patch.object(entregar, "empaquetar", lambda *a, **k: None), \
+                    mock.patch.object(capitulos, "generar_capitulos", lambda *a, **k: bloque_secreto), \
+                    mock.patch.object(entregar, "mandar_capitulos",
+                                      lambda b, titulo="", oculto=False: enviados_cap.append((b, titulo, oculto)) or True), \
+                    mock.patch.dict(os.environ, {"YT_PROXY": "x"}), \
+                    redirect_stdout(out), redirect_stderr(err):
+                ok = principal.procesar(CONF, ruta, v["id"], d, idiomas=["en"], a_mano=True, oculto=True,
+                                        registro=logs.append)
+            self.assertTrue(ok)
+            self.assertEqual(enviados_cap, [(bloque_secreto, "", True)])
+            todo_log = "\n".join(logs) + out.getvalue() + err.getvalue()
+            estado_txt = json.dumps(principal.cargar(ruta))
+            with open(os.path.join(d, "salida", "_oculto", "publicar.json"), encoding="utf-8") as f:
+                pub_txt = f.read()
+            for secreto in ("CapSecretoUno", "CapSecretoDos", "CapSecretoTres"):
+                self.assertNotIn(secreto, todo_log)
+                self.assertNotIn(secreto, estado_txt)
+                self.assertNotIn(secreto, pub_txt)
+            self.assertIn("Capítulos enviados por Telegram", todo_log)
+
+            # Si generar_capitulos lanza excepción, procesar() sigue devolviendo True
+            with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                    mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                    mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                    mock.patch.object(fuente, "bajar_audio", lambda *a: "a.m4a"), \
+                    mock.patch.object(fuente, "a_wav", lambda *a: "a.wav"), \
+                    mock.patch.object(fuente, "transcribir", lambda *a: []), \
+                    mock.patch.object(fuente, "agrupar", lambda *a: frases), \
+                    mock.patch.object(traducir, "corregir_espanol", lambda c, f, r, resumen=None: f), \
+                    mock.patch.object(traducir, "metadatos", lambda *a, **k: {}), \
+                    mock.patch.object(entregar, "empaquetar", lambda *a, **k: None), \
+                    mock.patch.object(capitulos, "generar_capitulos",
+                                      side_effect=RuntimeError("boom secreto")), \
+                    mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+                self.assertTrue(principal.procesar(CONF, ruta, v["id"], d, idiomas=["en"], a_mano=True, oculto=True,
+                                                   registro=lambda *_: None))
+
+            # En solo_titulos no se llama a generar_capitulos
+            with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                    mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                    mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                    mock.patch.object(traducir, "metadatos", lambda *a, **k: {}), \
+                    mock.patch.object(entregar, "empaquetar", lambda *a, **k: None), \
+                    mock.patch.object(capitulos, "generar_capitulos",
+                                      side_effect=AssertionError("no debía ejecutarse en solo_titulos")), \
+                    mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+                self.assertTrue(principal.procesar(CONF, ruta, v["id"], d, idiomas=["en"], a_mano=True, oculto=True,
+                                                   forzar_solo_titulos=True, registro=lambda *_: None))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

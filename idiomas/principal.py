@@ -542,6 +542,21 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
                      doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
         _cambiar(ruta_estado, yt_id, final)
     shutil.rmtree(carpeta, ignore_errors=True)
+    if frases and not solo_titulos:
+        try:
+            from . import capitulos
+            dur = int(v.get("segundos") or (frases[-1].get("fin") if isinstance(frases[-1], dict) else 0) or 0)
+            bloque = capitulos.generar_capitulos(conf, frases, dur, v.get("titulo", ""), v.get("descripcion", ""),
+                                                 registro=registro, oculto=discreto)
+            if bloque:
+                ok_cap = entregar.mandar_capitulos(bloque, titulo="" if discreto else v.get("titulo", ""),
+                                                   oculto=discreto)
+                registro("[capitulos] Capítulos enviados por Telegram" if ok_cap
+                         else "[capitulos] no se pudieron enviar los capítulos")
+            else:
+                registro("[capitulos] Capítulos omitidos")
+        except Exception as ex:  # noqa: BLE001 (un fallo en capítulos nunca rompe procesar ni publicar)
+            registro(f"[capitulos] error ({type(ex).__name__})")
     registro(f"[procesar] {yt_id}: preparado en {(time.time() - t0) / 60:.0f} min ({', '.join(sorted(textos)) or 'solo títulos'}; "
              f"doblados: {', '.join(doblados) or 'ninguno'})")
     return True

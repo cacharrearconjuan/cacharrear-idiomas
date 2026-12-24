@@ -82,15 +82,33 @@ def comprobar_chat():
     return (r.json().get("result") or {}).get("type", "?")
 
 
-def mandar(texto):
+def mandar(texto, parse_mode=None):
     if not (token() and chat()):
         print("[telegram] sin TELEGRAM_ORDENES_TOKEN o TELEGRAM_CHAT_ID; no se manda el mensaje")
         return False
-    r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendMessage"), timeout=30, datos={
-        "chat_id": chat(), "text": texto[:4000], "disable_web_page_preview": True}))
+    datos = {"chat_id": chat(), "text": texto[:4000], "disable_web_page_preview": True}
+    if parse_mode:
+        datos["parse_mode"] = parse_mode
+    r = _con_reintentos(lambda: red.pedir(API.format(token=token(), metodo="sendMessage"), timeout=30, datos=datos))
     if not r.ok:
         print(f"[telegram] no se pudo mandar el mensaje (HTTP {r.status}{_motivo(r)})")
     return r.ok
+
+
+def mandar_capitulos(bloque, titulo="", oculto=False):
+    """Manda capítulos como mensaje aparte fácil de copiar (<pre> HTML), con fallback a texto plano."""
+    import html
+    bloque = str(bloque or "").strip()
+    if not bloque:
+        return False
+    prefijo = "🔒 " if oculto else ""
+    extra = f" de «{html.escape(str(titulo)[:120], quote=False)}»" if (titulo and not oculto) else ""
+    cab_html = f"{prefijo}📑 Capítulos sugeridos{extra} (toca para copiar):"
+    if mandar(f"{cab_html}\n<pre>{html.escape(bloque, quote=False)}</pre>", parse_mode="HTML"):
+        return True
+    extra_txt = f" de «{str(titulo)[:120]}»" if (titulo and not oculto) else ""
+    cab_txt = f"{prefijo}📑 Capítulos sugeridos{extra_txt} (toca para copiar):"
+    return mandar(f"{cab_txt}\n{bloque}")
 
 
 def mandar_archivo(ruta, pie=""):
