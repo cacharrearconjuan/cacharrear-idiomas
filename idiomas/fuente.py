@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 
 from . import red
 
@@ -20,8 +21,24 @@ GROQ_AUDIO = "https://api.groq.com/openai/v1/audio/transcriptions"
 INVENTADAS = re.compile(r"amara\.org|subt[ií]tulos (?:realizados|hechos|por) |subtitulado por|^\W*$", re.I)
 
 
+# Whisper gratis en Groq: 1800 s de audio por hora y 7200 por día (y 25 MB por archivo). En trozos de 10 min caben tres
+# por hora, y lo que ya salió no se vuelve a pedir
+TROZO_S = 600
+CUPO_HORA_S = 1800
+ESPERA_CORTA_S = 15 * 60                            # hasta aquí se espera en el mismo trabajo (si cabe)
+SIN_DATO_S = (60, 180)                              # si Groq no dice cuánto esperar
+
+
 class FalloFuente(Exception):
     pass
+
+
+class CupoWhisper(FalloFuente):
+    """Groq pide esperar más de lo que cabe en este trabajo. `progreso`: lo ya transcrito, para seguir otro día u otra
+    ronda (transcribir(…, previo=progreso)); `espera`: segundos hasta que merezca la pena seguir."""
+    def __init__(self, texto, progreso, espera):
+        super().__init__(texto)
+        self.progreso, self.espera = progreso, espera
 
 
 def proxy():
@@ -266,10 +283,21 @@ def _es_la_pista(texto, pista, sin_voz=0.0):
     return len(t) >= 5 or (sin_voz > 0.5 and len(t) >= 2)
 
 
-def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
-    """[(inicio, fin, texto)] de lo que se dice, con Whisper en trozos de 20 min (Groq gratis: 25 MB por archivo).
-    Lanza FalloFuente si no hay clave o falla algún trozo (a medias, el doblaje saldría cojo)."""
-    import time
+def _previo_vale(previo, reales, trozo_s):
+    """¿El progreso guardado es de este mismo audio, partido igual? (se vuelve a bajar, y el vídeo pudo recortarse)"""
+    try:
+        n, partes = int(previo["trozos"]), [float(x) for x in previo["duraciones"]]
+        return (float(previo["trozo_s"]) == trozo_s and 0 < n <= len(reales) == len(partes)
+                and all(a and abs(a - b) <= 1.0 for a, b in zip(reales, partes))
+                and all(len(f) == 3 for f in previo["frases"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def transcribir(audio, carpeta, glosario=(), registro=print, previo=None, limite=None, trozo_s=TROZO_S):
+    """[(inicio, fin, texto)] de lo que se dice, con Whisper en trozos de `trozo_s`. Lanza FalloFuente si no hay clave o
+    falla algún trozo (a medias, el doblaje saldría cojo). Con el cupo de Groq agotado espera lo que pida si es poco y
+    acaba antes de `limite` (time.time()); si no, CupoWhisper con lo hecho, que se retoma pasándolo en `previo`."""
     clave = os.environ.get("GROQ_API_KEY", "").strip()
     if not clave:
         raise FalloFuente("falta GROQ_API_KEY (Whisper)")
@@ -286,18 +314,46 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
     if p.returncode or not trozos:
         raise FalloFuente("no se pudo sacar el audio para Whisper")
     pista = pista_whisper(list(glosario))
-    frases, desde = [], 0.0
+    frases, desde, hechos = [], 0.0, 0
+    reales = [_duracion(x) for x in trozos]
+    if previo and previo.get("trozos"):
+        if _previo_vale(previo, reales, trozo_s):
+            hechos = int(previo["trozos"])
+            frases = [(float(a), float(b), str(t)) for a, b, t in previo["frases"]]
+            registro(f"[whisper] sigo por el trozo {hechos + 1} de {len(trozos)}")
+        else:
+            registro("[whisper] lo guardado no cuadra con este audio: empiezo de cero")
+
+    def aplazar(espera):
+        falta = sum(d or trozo_s for d in reales[k:])
+        # (que en la próxima quepa todo lo que se pueda: menos bajadas por la conexión de casa)
+        espera = max(espera, 3600.0 * min(falta, CUPO_HORA_S) / CUPO_HORA_S)
+        return CupoWhisper(f"cupo de Whisper (Groq) agotado en el trozo {k + 1} de {len(trozos)}",
+                           {"trozos": k, "trozo_s": trozo_s, "duraciones": reales, "frases": frases}, espera)
     for k, archivo in enumerate(trozos):
+        if k < hechos:
+            desde += reales[k] or trozo_s
+            continue
         cuerpo, tipo = _multipart([("model", "whisper-large-v3-turbo"), ("language", "es"), ("temperature", "0"),
                                    ("response_format", "verbose_json"), ("prompt", pista)], archivo)
-        for intento in range(3):
+        cupos = fallos = 0
+        while True:
             r = red.pedir(GROQ_AUDIO, timeout=300, datos=cuerpo,
                           cabeceras={"Authorization": "Bearer " + clave, "Content-Type": tipo})
-            if (r.status == 429 or r.status >= 500 or r.status == 0) and intento < 2:
-                try:
-                    espera = min(90.0, float(r.cabecera("retry-after") or 20))
-                except ValueError:
-                    espera = 20.0
+            if r.status == 429:
+                pide = red.segundos_espera(r)
+                if cupos >= 3 or (pide is None and cupos >= len(SIN_DATO_S)):
+                    raise aplazar(pide or 1800.0)   # (dice una cosa y luego otra: en otra ronda)
+                espera = max(1.0, pide + 2.0 if pide is not None else float(SIN_DATO_S[cupos]))
+                if espera > ESPERA_CORTA_S + 2 or (limite and time.time() + espera > limite):
+                    raise aplazar(espera)
+                cupos += 1
+                registro(f"[whisper] cupo de Groq agotado en el trozo {k + 1}; espero {espera:.0f} s")
+                time.sleep(espera)
+                continue
+            if (r.status >= 500 or r.status == 0) and fallos < 2:
+                fallos += 1
+                espera = min(90.0, red.segundos_espera(r) or 20.0)
                 registro(f"[whisper] HTTP {r.status} en el trozo {k + 1}; reintento en {espera:.0f} s")
                 time.sleep(espera)
                 continue
@@ -315,7 +371,7 @@ def transcribir(audio, carpeta, glosario=(), registro=print, trozo_s=1200):
                 continue
             frases.append((round(desde + float(s.get("start") or 0), 2), round(desde + float(s.get("end") or 0), 2),
                            texto))
-        desde += _duracion(archivo) or trozo_s     # (lo real, no 20 min justos)
+        desde += reales[k] or trozo_s              # (lo real, no 10 min justos)
     registro(f"[whisper] {len(frases)} trozos de voz, {sum(len(t.split()) for _, _, t in frases)} palabras")
     return frases
 

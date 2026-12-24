@@ -44,9 +44,10 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write                     # solo para guardar la rama «estado»
-    outputs:                              # (públicos: un id público o «_oculto», nunca otra cosa)
+    outputs:                              # (públicos: un id público o «_oculto»; en `sigue`, el id, cifrado)
       video: ${{ steps.toca.outputs.video }}
       oculto: ${{ steps.toca.outputs.oculto }}
+      sigue: ${{ steps.toca.outputs.sigue }}
       paquete: ${{ steps.procesar.outputs.paquete }}
     env:
       PYTHONUNBUFFERED: "1"
@@ -132,6 +133,7 @@ jobs:
           VIDEO: ${{ steps.toca.outputs.video }}
           A_MANO: ${{ steps.toca.outputs.a_mano }}
           SOLO_TITULOS: ${{ steps.toca.outputs.solo_titulos }}
+          SIGUE: ${{ steps.toca.outputs.sigue }}
           GH_TOKEN: ${{ github.token }}   # (para guardar ya el «procesando» en la rama estado)
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -144,7 +146,7 @@ jobs:
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
           if [ "$SOLO_TITULOS" = "1" ]; then extra="$extra --solo-titulos"; fi
-          python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin $extra
+          python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin --sigue="$SIGUE" $extra
       # Lo preparado pasa al trabajo «publicar» cifrado (los artefactos de un repo público los puede bajar cualquiera:
       # idiomas/paquete.py). También el de un vídeo oculto: va igual, sin id ni título, y dura 1 día
       - name: Pasar el paquete, cifrado, a «publicar»
@@ -210,6 +212,7 @@ jobs:
         timeout-minutes: 20
         env:
           VIDEO: ${{ needs.ronda.outputs.video }}
+          SIGUE: ${{ needs.ronda.outputs.sigue }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
@@ -223,7 +226,7 @@ jobs:
             echo "::error::El repo no está limpio: no publico nada"; echo "$raros" | cut -c1-120; exit 1
           fi
           python -B -I -S -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
-            publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin
+            publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin --sigue="$SIGUE"
       # (De un vídeo oculto, nunca: este artefacto va sin cifrar)
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
         if: always() && needs.ronda.outputs.oculto != '1' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''

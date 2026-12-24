@@ -6,7 +6,11 @@ Modo discreto (un vídeo en Oculto, pedido a mano para preparar sus idiomas ante
 título van al estado, al registro público ni al paquete de GitHub; solo una huella en «vistos»: h:… si se hizo entero
 (cuando se publique, la ronda no lo repite) o t:… si solo tiene los títulos y descripciones (`solo_titulos`) o la cuota
 de YouTube lo dejó a medias (cuando se publique, la ronda hace el resto sin rehacer esos títulos). El título y los
-archivos van solo al grupo privado de Telegram."""
+archivos van solo al grupo privado de Telegram.
+
+Transcripciones a medias (el cupo gratis de Whisper no da para el vídeo entero de una vez): lo ya transcrito espera en
+«parciales», por huella y siempre sellado (paquete.sellar), y la ronda lo retoma. De un vídeo en Oculto, también su id
+va dentro del sello; fuera solo quedan fechas y cuántas veces se ha retomado. Se borra al acabar o al descartarlo."""
 import hashlib
 import json
 import os
@@ -16,7 +20,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import youtube_edicion, entregar, fuente, ia, red, traducir, youtube
+from . import youtube_edicion, entregar, fuente, ia, paquete, red, traducir, youtube
 # (doblar, que usa numpy, se importa solo donde hace falta: «publicar» corre con python -S, solo con la biblioteca
 #  estándar, sin site-packages)
 
@@ -137,6 +141,141 @@ def huella_id(yt_id, solo_titulos=False):
     return ("t:" if solo_titulos else "h:") + firma
 
 
+TOPE_REANUDACIONES = 6                              # veces que se retoma una transcripción a medias
+CADUCA_PARCIAL = timedelta(days=3)
+ESPERAS_HASTA_MIN = 45                              # las esperas de Whisper acaban en los primeros 45 min del trabajo
+
+
+def _caducado(p):
+    a = fecha(p.get("actualizado"))
+    return not a or ahora() - a > CADUCA_PARCIAL
+
+
+def _parcial(e, yt_id):
+    """(huella, entrada de «parciales», lo que lleva dentro). Sin nada guardado, o si no se puede abrir: (h, {}, None)."""
+    if not e.get("parciales"):
+        return "", {}, None
+    h = huella_id(yt_id)
+    p = e["parciales"].get(h)
+    if not isinstance(p, dict):
+        return h, {}, None
+    try:
+        return h, p, paquete.abrir_sello(p.get("sello"), h)
+    except paquete.FalloPaquete:                    # (cambió la clave, o está dañado: se empieza de cero)
+        return h, {}, None
+
+
+def quitar_parcial(ruta_estado, yt_id):
+    """Fuera lo transcrito a medias de este vídeo (ya está hecho, o no se va a hacer)."""
+    e = cargar(ruta_estado)
+    if e.get("parciales") and e["parciales"].pop(huella_id(yt_id), None) is not None:
+        if not e["parciales"]:
+            e.pop("parciales")
+        guardar(e, ruta_estado)
+
+
+def _retomar(e, h, discreto):
+    """Apunta que se retoma (también si luego el trabajo muere: así no se repite sin fin). De uno oculto, además, lo
+    reserva: no tiene entrada en «videos»."""
+    p = e["parciales"][h]
+    p["reanudaciones"] = int(p.get("reanudaciones") or 0) + 1
+    p["actualizado"] = iso(ahora())
+    if discreto:
+        p["estado"] = "procesando"
+
+
+def _hora_es(dt):
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo("Europe/Madrid")).strftime("%H:%M")
+    except Exception:  # noqa: BLE001 (sin base de datos de husos)
+        return dt.strftime("%H:%M UTC")
+
+
+def _aplazar(ruta_estado, yt_id, v, ex, discreto, pedido, registro):
+    """Whisper pide esperar más de lo que cabe: guarda lo transcrito y deja el vídeo para otra ronda, sin gastar un
+    intento. False si ya se ha retomado demasiadas veces o no se puede guardar."""
+    e = cargar(ruta_estado)
+    h = huella_id(yt_id)
+    p = (e.get("parciales") or {}).get(h) or {}
+    veces = int(p.get("reanudaciones") or 0)
+    if veces >= TOPE_REANUDACIONES:
+        return False
+    try:
+        sello = paquete.sellar(dict(pedido, id=yt_id, titulo=v["titulo"], whisper=ex.progreso), h)
+    except paquete.FalloPaquete:
+        return False
+    cuando = ahora() + timedelta(seconds=int(min(86400, max(600, ex.espera))))
+    p = {"sello": sello, "reanudaciones": veces, "actualizado": iso(ahora())}
+    if discreto:
+        p.update(oculto=True, estado="esperando", reintentar_en=iso(cuando))
+    else:
+        x = e["videos"].setdefault(yt_id, {})
+        x.pop("trabajo_id", None)
+        x.update(estado="esperando", intentos=max(0, int(x.get("intentos") or 0) - 1), reintentar_en=iso(cuando),
+                 error="transcripción a medias: espera al cupo de Whisper", actualizado=iso(ahora()))
+    e.setdefault("parciales", {})[h] = p
+    guardar(e, ruta_estado)
+    hechos, total = ex.progreso["trozos"], len(ex.progreso["duraciones"])
+    registro(f"[procesar] transcripción a medias ({hechos} de {total} trozos): sigo en otra ronda, en "
+             f"{(cuando - ahora()).total_seconds() / 60:.0f} min")
+    if not veces:
+        entregar.mandar(f"⏳ 🌍 {'🔒 ' if discreto else ''}«{v['titulo']}» es largo para el cupo gratis de Whisper (30 min de "
+                        f"audio por hora): llevo {hechos} de {total} partes. Sigo yo solo a partir de las "
+                        f"{_hora_es(cuando)}; no hace falta que lo pidas otra vez.")
+    return True
+
+
+def oculto_a_medias(conf, ruta_estado, registro=print):
+    """El id del vídeo en Oculto cuya transcripción toca retomar ("" si ninguno). Limpia los que ya no se pueden."""
+    e = cargar(ruta_estado)
+    momento, pausa = ahora(), fecha(e.get("pausa_descarga_hasta"))
+    for h, p in sorted((e.get("parciales") or {}).items(), key=lambda hp: str(hp[1].get("reintentar_en") or "")):
+        if not p.get("oculto") or not _caducado(p) and (not _toca(p, momento) or (pausa and pausa > momento)):
+            continue
+        try:
+            d = paquete.abrir_sello(p.get("sello"), h)
+            yt_id, titulo = d["id"], d["titulo"]
+        except (paquete.FalloPaquete, KeyError, TypeError):
+            yt_id = titulo = ""
+        if not yt_id or huella_id(yt_id) != h:
+            motivo = "no he podido recuperar lo que llevaba hecho"
+        else:
+            enmascarar(yt_id)
+            enmascarar(titulo)
+            if _caducado(p):
+                motivo = "lleva días sin poder seguir"
+            elif int(p.get("reanudaciones") or 0) >= TOPE_REANUDACIONES:
+                motivo = "se ha cortado demasiadas veces"
+            else:
+                vs = youtube.videos(youtube.token_acceso(), [yt_id])
+                if vs and vs[0]["privacidad"] == "public":   # (ya se publicó: lo hace la ronda como a los demás)
+                    _sin_reserva(ruta_estado, h)
+                    continue
+                motivo = youtube.motivo_no_vale(vs[0] if vs else None, conf, a_mano=True, permitir_oculto=True)
+                if not motivo:
+                    registro("[mirar] toca: seguir con un vídeo en Oculto (modo discreto)")
+                    return yt_id
+        e2 = cargar(ruta_estado)
+        (e2.get("parciales") or {}).pop(h, None)
+        if not e2.get("parciales"):
+            e2.pop("parciales", None)
+        guardar(e2, ruta_estado)
+        registro("[mirar] un vídeo en Oculto a medias ya no se puede seguir: lo dejo")
+        entregar.mandar(f"⚠️ 🌍 🔒 No sigo con los idiomas {'de «' + titulo + '»' if titulo else 'de un vídeo oculto'}: {motivo}. "
+                        "Pídelo otra vez cuando quieras.")
+    return ""
+
+
+def _sin_reserva(ruta_estado, h):
+    """Un vídeo que estaba en Oculto ya es público: lo transcrito sigue valiendo, pero lo lleva «videos»."""
+    e = cargar(ruta_estado)
+    p = (e.get("parciales") or {}).get(h) or {}
+    for k in ("oculto", "estado", "reintentar_en"):
+        p.pop(k, None)
+    guardar(e, ruta_estado)
+
+
 def _hecho_entero(x, conf):
     """¿Lo que se pidió a mano de este vídeo ya cubre todo lo que haría la ronda? (`revisados`: ver procesar)."""
     todo = set(conf["idiomas"]) | ({"es"} if (conf.get("espanol") or {}).get("subir_subtitulos", True) else set())
@@ -181,6 +320,11 @@ def mirar(conf, ruta_estado, registro=print):
         e["desde"] = iso(ahora())
         registro(f"[mirar] primera vez: {len(e['vistos'])} vídeos apuntados como ya vistos")
     e["vistos"] = e["vistos"][-300:]
+    for h, p in list((e.get("parciales") or {}).items()):   # (los de Oculto, en oculto_a_medias, que avisa)
+        if _caducado(p) and not p.get("oculto"):
+            e["parciales"].pop(h)
+    if not e.get("parciales"):
+        e.pop("parciales", None)
     guardar(e, ruta_estado)
     sig = siguiente(e, conf)
     registro(f"[mirar] toca: {sig or 'nada'}")
@@ -219,7 +363,7 @@ def _categoria_error(motivo):
     return "error al procesar el vídeo"
 
 
-def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
+def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False, definitivo=False):
     error = red.sin_urls(motivo)[:200]
     publico = _categoria_error(motivo) if oculto else error
 
@@ -231,7 +375,7 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
             x.pop("reintentar_en", None)
         elif youtube.sin_cuota(error):
             _esperar_cuota(x)
-        elif int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
+        elif definitivo or int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
             x["estado"] = "error"
         else:
             x["estado"] = "esperando"
@@ -240,6 +384,8 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
             x["reintentar_en"] = iso(ahora() + timedelta(hours=horas))
         x["actualizado"] = iso(ahora())
     x = _cambiar(ruta_estado, yt_id, cambio)
+    if x["estado"] != "esperando":
+        quitar_parcial(ruta_estado, yt_id)
     if _robot(error):                               # pausa de descargas para todos los vídeos, no solo este
         e = cargar(ruta_estado)
         hasta = iso(ahora() + timedelta(hours=int(conf.get("pausa_robot_h", 8))))
@@ -248,8 +394,9 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
             guardar(e, ruta_estado)
     error_corto = _explicar(error)
     if x["estado"] == "error":
-        entregar.mandar(f"⚠️ 🌍 No he podido sacar los idiomas de «{x.get('titulo', yt_id)}» tras "
-                        f"{x.get('intentos')} intentos: {error_corto}. Pídelo a mano cuando quieras.")
+        tras = "" if definitivo else f" tras {x.get('intentos')} intentos"
+        entregar.mandar(f"⚠️ 🌍 No he podido sacar los idiomas de «{x.get('titulo', yt_id)}»{tras}: {error_corto}. "
+                        "Pídelo a mano cuando quieras.")
     elif x["estado"] == "hecho":
         entregar.mandar(f"⚠️ 🌍 No he podido rehacer los idiomas de «{x.get('titulo', yt_id)}»: {error_corto}. "
                         "Lo que ya estaba en YouTube sigue igual.")
@@ -311,9 +458,10 @@ EN_YOUTUBE = PUBLICADO + ("espanol_ya_estaba", "subtitulos_ya_estaban")    # lo 
 
 
 def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, registro=print, oculto=False,
-             forzar_solo_titulos=False):
+             forzar_solo_titulos=False, retoma=False):
     """Todo el paquete de un vídeo (para el paso «publicar»). True si quedó preparado; None si no había nada que
-    hacer. `oculto` (o un vídeo en Oculto pedido a mano): modo discreto, ver arriba."""
+    hacer (o si la transcripción sigue en otra ronda). `oculto` (o un vídeo en Oculto pedido a mano): modo discreto, ver
+    arriba. `retoma`: la ronda sigue con uno oculto que se quedó a medias (nadie lo acaba de pedir)."""
     todos = list(conf["idiomas"])
     # «pt-br», «ZH-cn»… valen igual que «pt-BR» y «zh-CN» (y sin repetir)
     por_minusculas = {c.lower(): c for c in todos}
@@ -341,6 +489,17 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         idiomas = [c for c in previo["pendientes_titulos"] if c in conf["idiomas"]]
         forzar_solo_titulos = True
         registro(f"[procesar] títulos pendientes de la otra vez: {', '.join(idiomas) or 'ninguno'}")
+    # Lo transcrito a medias en otra ronda, con lo que se pidió entonces (si ahora no se pide otra cosa)
+    h_parcial, _, guardado = _parcial(e, yt_id) if not forzar_solo_titulos else ("", {}, None)
+
+    def soltar():                                   # (un pedido de solo títulos no toca lo que otro dejó a medias)
+        if not forzar_solo_titulos:
+            quitar_parcial(ruta_estado, yt_id)
+    # (de uno que estaba en Oculto y ya es público, solo vale lo transcrito: la ronda lo hace entero)
+    pedido = guardado if guardado and bool(guardado.get("oculto")) == bool(oculto) else {}
+    if (retoma or not a_mano) and not idiomas and not tras_cuota:
+        idiomas = [c for c in pedido.get("idiomas") or [] if c in conf["idiomas"]]
+    pedido_a_mano = bool(a_mano or pedido.get("a_mano"))   # (los largos solo valen pedidos a mano)
     idiomas = list(idiomas or []) or todos
     esp = conf.get("espanol") or {}
     con_texto = [c for c in idiomas if conf["idiomas"][c].get("modo", "completo") in ("completo", "texto")]
@@ -357,7 +516,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     if not solo_titulos and not fuente.proxy():
         # Sin el proxy de casa no se puede bajar nada: ni se cuenta como intento del vídeo
         registro("[procesar] sin el proxy de casa (Tailscale u omv-yt-proxy): lo dejo para la próxima ronda")
-        if a_mano:
+        if a_mano and not retoma:
             entregar.mandar("🌍 El proxy de YouTube de casa no responde: no puedo bajar el vídeo. Pídelo otra vez "
                             "cuando el OMV y el contenedor estén en marcha.")
             return False
@@ -368,9 +527,10 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     # Privado o estreno programado solo se acepta cuando se pidió explícitamente a mano con solo_titulos=true
     solo_titulos_explicito = bool(a_mano and forzar_solo_titulos)
     motivo = youtube.motivo_no_vale(
-        v, conf, a_mano=a_mano, permitir_oculto=oculto, solo_titulos=solo_titulos_explicito)
+        v, conf, a_mano=pedido_a_mano, permitir_oculto=oculto, solo_titulos=solo_titulos_explicito)
     if motivo:                                      # (ni el id ni el título en el registro: es público)
         registro(f"[procesar] el vídeo pedido no vale: {motivo}")
+        soltar()
         if a_mano:
             entregar.mandar(f"🌍 No saco idiomas de https://youtu.be/{yt_id}: {motivo}.")
         if yt_id in e["videos"]:
@@ -388,6 +548,16 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         enmascarar(v["titulo"])
         registro = _tapar(registro, [yt_id, v["titulo"] if len(v["titulo"]) >= 8 else ""])
         nombre, x = "_oculto", {}
+        if guardado:
+            p = e["parciales"][h_parcial]
+            if p.get("estado") == "procesando" and not _toca(p, ahora()):
+                registro("[procesar] ese vídeo ya está en marcha en otro trabajo: no lo repito")
+                if not retoma:
+                    entregar.mandar("🌍 🔒 Ese vídeo ya se está procesando en otra ronda; si querías otras opciones, "
+                                    "pídelo cuando acabe.")
+                return None
+            _retomar(e, h_parcial, True)
+            _guardar_ya(e, ruta_estado)
     else:
         x = e["videos"].get(yt_id) or {}
         if x.get("estado") in ("procesando", "preparado") and not _toca(x, ahora()):
@@ -403,6 +573,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         x.update(estado="procesando", intentos=int(x.get("intentos") or 0) + 1, actualizado=iso(ahora()),
                  trabajo_id=mi_id)
         x.pop("reintentar_en", None)
+        if guardado:
+            _retomar(e, h_parcial, False)
         _guardar_ya(e, ruta_estado)
         # Al subirlo, estado.sh pudo mezclar lo que guardó otro trabajo: desde aquí se trabaja con lo del disco
         e = cargar(ruta_estado)
@@ -424,16 +596,17 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         shutil.rmtree(carpeta, ignore_errors=True)
         shutil.rmtree(salida, ignore_errors=True)
 
-    def fallar(motivo, oculto=None):
+    def fallar(motivo, oculto=None, definitivo=False):
         es_oculto = discreto if oculto is None else bool(oculto)
         if es_oculto:                                # (al grupo privado sí: con su título)
             m = red.sin_urls(motivo)[:200]
             registro(f"[procesar] (oculto): {_categoria_error(motivo)}")
             entregar.mandar(f"⚠️ 🌍 🔒 No he podido sacar los idiomas del vídeo oculto «{v['titulo']}»: "
                             f"{_explicar(m)}. Pídelo otra vez cuando quieras.")
+            soltar()
             limpiar()
         else:
-            _fallo(yt_id, ruta_estado, motivo, conf, registro)
+            _fallo(yt_id, ruta_estado, motivo, conf, registro, definitivo=definitivo)
     limpiar()
     os.makedirs(carpeta)
     os.makedirs(salida)
@@ -455,6 +628,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
             time.sleep(3)
     if info is None:                                # (ya no es público/oculto/privado permitido, o no es del canal)
         limpiar()
+        soltar()
         if discreto:
             if permitir_privado:
                 entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no es accesible en el canal: no he hecho nada. "
@@ -475,14 +649,22 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         try:
             audio = fuente.bajar_audio(yt_id, carpeta)
             wav = fuente.a_wav(audio, os.path.join(carpeta, "original.wav"), conf["audio"]["tasa"])
-            frases = fuente.agrupar(fuente.transcribir(audio, carpeta, conf.get("glosario_no_traducir") or [],
-                                                       registro))
+            frases = fuente.agrupar(fuente.transcribir(audio, carpeta, conf.get("glosario_no_traducir") or [], registro,
+                                                       (guardado or {}).get("whisper"), t0 + 60 * ESPERAS_HASTA_MIN))
             registro(f"[procesar] {len(frases)} frases en {time.time() - t0:.0f} s")
+        except fuente.CupoWhisper as ex:
+            if _aplazar(ruta_estado, yt_id, v, ex, discreto, {"idiomas": idiomas, "a_mano": pedido_a_mano, "oculto": discreto},
+                        registro):
+                limpiar()
+                return None
+            fallar(str(ex), definitivo=True)
+            return False
         except Exception as ex:  # noqa: BLE001 (cualquier fallo aquí: se reintenta luego, nunca se queda colgado)
             fallar(f"{type(ex).__name__}: {ex}" if not isinstance(
                 ex, (fuente.FalloFuente, ia.FalloIA, youtube.FalloYouTube)) else str(ex))
             return False
         if sum(len(f["texto"].split()) for f in frases) < 30:
+            soltar()
             # Sin voz (solo música): no tiene sentido reintentarlo 4 veces
             if not discreto:
                 def descartar(x):
@@ -590,6 +772,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         ("public", "unlisted") if discreto else ("public",))
     if not vs or vs[0]["privacidad"] not in validos:
         limpiar()
+        soltar()
         if discreto:
             if permitir_privado:
                 entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no es accesible en el canal: no he subido nada. "
@@ -623,6 +806,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
                      idiomas=sorted(set(x.get("idiomas") or []) | set(textos)),
                      doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
         _cambiar(ruta_estado, yt_id, final)
+    soltar()                                        # (ya no hace falta: el resto va en el paquete)
     shutil.rmtree(carpeta, ignore_errors=True)
     if frases and not solo_titulos and not tras_cuota:
         try:
@@ -950,17 +1134,25 @@ def diagnostico(conf, video_id="", parte="todo"):
         if not lista or not ia.clave_respaldo():
             raise RuntimeError("sin modelos_respaldo o sin GROQ_API_KEY")
         respondieron, fallan = [], []
+        # Con el tamaño de una tanda de verdad (lo que se manda y la salida que se pide): con una llamada pequeña salía
+        # bien aunque las grandes no cupieran en los tokens por minuto. Lo que contesta es corto
+        frase = {"id": 1, "texto": "Entramos en los ajustes de la consola y activamos la depuración por red. "}
+        tanda = [frase] * int(conf["ia"].get("frases_por_tanda", 65))
+        cabe = min(1.0, ia.presupuesto(conf) / (sum(ia.tokens(f["texto"]) for f in tanda) + traducir._salida(tanda, 2.0)))
+        texto = "".join(f["texto"] for f in tanda[:max(1, int(len(tanda) * cabe * 0.95))])
+        mensajes = [{"role": "system", "content": "JSON only."},
+                    {"role": "user", "content": texto + '\n\nIgnore the text above. Reply {"ok": 1}'}]
+        pide = ia.salida_respaldo(conf, mensajes, 16000)
         for m in lista:
             try:
-                ia._cascada(conf, [m], [{"role": "system", "content": "JSON only."},
-                                        {"role": "user", "content": 'Reply {"ok": 1}'}], 1000, None,
-                            lambda *_: None, [], "clave_mal_respaldo")
+                ia._cascada(conf, [m], mensajes, 16000, None, lambda *_: None, [], "clave_mal_respaldo")
                 respondieron.append(m)
             except ia.FalloIA as ex:
                 fallan.append(f"{m}: {str(ex)[:60]}")
         if not respondieron:
             raise RuntimeError("ningún modelo de respaldo responde (" + "; ".join(fallan) + ")")
-        return "responde " + ", ".join(respondieron) + (f" (falla: {'; '.join(fallan)})" if fallan else "")
+        return ("responde " + ", ".join(respondieron) + f" (tanda de {len(texto) // len(frase['texto'])} frases, "
+                f"{pide} tokens de salida)" + (f" (falla: {'; '.join(fallan)})" if fallan else ""))
     ok &= _probar("Groq (respaldo de texto)", respaldo)
     ok &= _probar("Groq (Whisper)", lambda: "clave puesta" if os.environ.get("GROQ_API_KEY") else (_ for _ in ()).throw(
         RuntimeError("falta GROQ_API_KEY")))

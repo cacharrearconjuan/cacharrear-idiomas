@@ -41,6 +41,30 @@ class _SinClavesFuera(urllib.request.HTTPRedirectHandler):
 CON_CLAVE = re.compile(r"authorization|cookie|token|key|secret", re.I)
 
 
+_TIEMPO = r"(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)(ms|s))?"
+
+
+def _duracion_texto(t):
+    """Segundos de «45», «45s», «12m34.5s», «1h2m3s» o «450ms»; None si no es eso."""
+    t = str(t or "").strip().lower()
+    if re.fullmatch(r"\d{1,9}(?:\.\d+)?", t):
+        return float(t)
+    m = re.fullmatch(_TIEMPO, t)
+    if not t or not m:
+        return None
+    h, mi, s, u = m.groups()
+    return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0) / (1000 if u == "ms" else 1)
+
+
+def segundos_espera(r):
+    """Lo que pide esperar un 429: lo mayor entre la cabecera Retry-After y lo que diga el mensaje («try again in
+    12m34.5s» de Groq, «retryDelay: 37s» de Google). None si no dice nada que se entienda. Un día, como mucho."""
+    m = re.search(r'(?:retryDelay"?\s*:\s*"?|try again in\s+)([0-9][0-9hms.]*)', r.texto or "", re.I)
+    vistos = [_duracion_texto(r.cabecera("retry-after")), _duracion_texto(m.group(1).rstrip(".")) if m else None]
+    vistos = [x for x in vistos if x is not None]
+    return min(86400.0, max(vistos)) if vistos else None
+
+
 def _origen(url):
     u = urllib.parse.urlsplit(url)
     return u.scheme, u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme)

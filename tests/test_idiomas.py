@@ -3645,5 +3645,568 @@ class TestTanda2(ConRed):
         self.assertEqual(principal.cargar(self.ruta)["videos"], {})
 
 
+SECRETO_ID, SECRETO_TITULO = "OcultoGroq1", "Guía Reservada de la Consola"
+
+
+class TestWhisperPorPartes(ConRed):
+    """El cupo gratis de Whisper (1800 s de audio por hora): esperar, guardar lo hecho y seguir en otra ronda."""
+    VID = "largo000001"
+
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.ruta, self.trabajo = os.path.join(self.d, "estado.json"), os.path.join(self.d, "trabajo")
+        self.reloj, self.libre, self.cupo_en = 1_800_000_000.0, 1800.0, 1_800_000_000.0
+        self.trozos, self.textos, self.dormidos, self.bajadas, self.listo = [], [], [], [], []
+        self.salida, self.cupo, self.recarga = "", 1800.0, 0.5
+        self.v = video(id=self.VID, titulo="Un vídeo largo", segundos=2700)
+        self.rutas["audio/transcriptions"] = self.whisper
+        from datetime import datetime, timezone
+        for p in (mock.patch.dict(os.environ, dict(TestTanda1.ENV, YT_PROXY="http://p:1", GROQ_API_KEY="q",
+                                                   GITHUB_RUN_ID="77")),
+                  mock.patch("time.time", lambda: self.reloj), mock.patch("time.sleep", self.dormir),
+                  mock.patch.object(principal, "ahora", lambda: datetime.fromtimestamp(int(self.reloj), timezone.utc)),
+                  mock.patch.object(entregar, "mandar", lambda t, **k: self.textos.append(t) or True),
+                  mock.patch.object(entregar, "mandar_capitulos", lambda *a, **k: True),
+                  mock.patch.object(youtube, "token_acceso", lambda: "t"),
+                  mock.patch.object(youtube, "videos", lambda a, i: [dict(self.v)] if self.v else []),
+                  mock.patch.object(youtube, "subidas", lambda a, n: (CONF["canal_id"], [
+                      dict(self.v)] if self.v and self.v["privacidad"] == "public" else [])),
+                  mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}),
+                  mock.patch.object(fuente, "bajar_audio", lambda i, c: self.bajadas.append(i) or "a.m4a"),
+                  mock.patch.object(fuente, "a_wav", lambda *a: "o.wav"),
+                  mock.patch.object(fuente.subprocess, "run", self.ffmpeg),
+                  mock.patch.object(traducir, "corregir_espanol", self.corregir),
+                  mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: {
+                      k: {"titulo": "T", "descripcion": "D"} for k in idi}),
+                  mock.patch.object(traducir, "frases", lambda c, fs, i, r: [f["texto"] for f in fs]),
+                  mock.patch.object(doblar, "doblar", lambda *a, **k: (None, []))):
+            p.start()
+            self.addCleanup(p.stop)
+        principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {}}, self.ruta)
+
+    def dormir(self, s):
+        self.dormidos.append(s)
+        self.reloj += s
+
+    def corregir(self, conf, frases, registro, resumen=None):
+        self.listo.append([(f["ini"], f["texto"]) for f in frases])
+        resumen.update(ok=1, fallo=0)
+        return frases
+
+    def ffmpeg(self, cmd, **k):
+        if cmd[0] == "ffprobe":
+            with open(cmd[-1]) as f:
+                return mock.Mock(returncode=0, stdout=f.read().split()[1], stderr="")
+        paso, falta, n = float(cmd[cmd.index("-segment_time") + 1]), float(self.v["segundos"]), 0
+        while falta > 0:
+            with open(cmd[-1] % n, "w") as f:
+                f.write(f"trozo={n} {min(paso, falta):.1f} fin")
+            falta, n = falta - paso, n + 1
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def whisper(self, url, cab, datos, metodo):
+        """Groq de mentira: un depósito de segundos de audio que se rellena poco a poco."""
+        import re
+        n, dur = re.search(rb"trozo=(\d+) ([\d.]+) fin", datos).groups()
+        n, dur = int(n), float(dur)
+        self.libre = min(self.cupo, self.libre + (self.reloj - self.cupo_en) * self.recarga)
+        self.cupo_en = self.reloj
+        if dur > self.libre + 0.01:
+            s = (dur - self.libre) / self.recarga
+            return resp(429, {"error": {"message": f"Rate limit reached on seconds of audio per hour (ASH). Please try "
+                                                   f"again in {int(s // 60)}m{s % 60:.1f}s. Need more?"}},
+                        {"Retry-After": str(int(s))})
+        self.libre -= dur
+        self.trozos.append(n)
+        return resp(200, {"segments": [{"start": 5.0 * k, "end": 5.0 * k + 5, "no_speech_prob": 0, "text":
+                                        f"Palabra reservada del trozo {n} número {k}."} for k in range(6)]})
+
+    def procesar(self, **k):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            r = principal.procesar(CONF, self.ruta, k.pop("vid", self.VID), self.trabajo, registro=print, **k)
+        self.salida += buf.getvalue()
+        return r
+
+    def crudo(self):
+        with open(self.ruta, encoding="utf-8") as f:
+            return f.read()
+
+    def x(self):
+        return principal.cargar(self.ruta)["videos"][self.VID]
+
+    def ronda(self):
+        """Una ronda automática: «toca» y «procesar» como en Actions. Devuelve (toca, lo que devolvió procesar)."""
+        vid = principal.mirar(CONF, self.ruta, lambda *_: None)
+        return vid, self.procesar(vid=vid) if vid else None
+
+    def transcribir(self, minutos=20, **k):
+        self.v["segundos"] = minutos * 60
+        c = tempfile.mkdtemp(dir=self.d)
+        return fuente.transcribir("a.m4a", c, (), lambda m: None, **k)
+
+    # --- la espera --------------------------------------------------------------------------------------------
+    def test_lee_la_espera_de_la_cabecera_y_del_mensaje(self):
+        def lee(cab, texto=""):
+            return red.segundos_espera(resp(429, texto.encode(), {"Retry-After": cab} if cab else {}))
+        for cab, texto, s in (("45", "", 45), ("45s", "", 45), ("12m34.5s", "", 754.5), ("1h2m3s", "", 3723),
+                              ("", "Please try again in 12m34.5s. Need more tokens?", 754.5),
+                              ("", "try again in 45s.", 45), ("", "try again in 450ms.", 0.45), ("", "Try again in 5m.", 300),
+                              ("", '"retryDelay": "37s"', 37), ("30", "Please try again in 2m0s.", 120),
+                              ("7200", "try again in 10s", 7200), ("999999", "", 86400),
+                              ("", "", None), ("mañana", "sin datos", None), ("nan", "", None), ("-5", "", None),
+                              ("Wed, 21 Oct 2026 07:28:00 GMT", "", None)):
+            self.assertEqual(lee(cab, texto), s, (cab, texto))
+
+    def test_trozos_de_diez_a_doce_minutos(self):
+        self.assertTrue(600 <= fuente.TROZO_S <= 720)
+        frases = self.transcribir(25)
+        self.assertEqual(self.trozos, [0, 1, 2])
+        self.assertEqual([f[0] for f in frases[::6]], [0.0, 600.0, 1200.0])
+        self.assertEqual(self.dormidos, [])
+
+    def test_espera_corta_en_el_mismo_trabajo(self):
+        self.libre = 1000.0                             # (el 2.º trozo: faltan 200 s de audio = 400 s de espera)
+        frases = self.transcribir(20, limite=self.reloj + 2700)
+        self.assertEqual((self.trozos, len(frases)), ([0, 1], 12))
+        self.assertEqual(self.dormidos, [402.0])        # (la espera entera, no 90 s)
+
+    def test_espera_larga_o_que_no_cabe_se_aplaza(self):
+        self.libre = 700.0                              # (500 s de audio = 1000 s: más de 15 min)
+        with self.assertRaises(fuente.CupoWhisper) as c:
+            self.transcribir(20, limite=self.reloj + 9999)
+        self.assertEqual((c.exception.progreso["trozos"], len(c.exception.progreso["frases"])), (1, 6))
+        self.assertGreaterEqual(c.exception.espera, 1000)
+        self.trozos.clear()
+        self.libre = 1000.0                             # (corta, pero el trabajo no da para esperarla)
+        with self.assertRaises(fuente.CupoWhisper):
+            self.transcribir(20, limite=self.reloj + 300)
+        self.assertEqual(self.dormidos, [])
+        self.assertEqual(self.trozos, [0])
+
+    def test_sin_dato_de_espera_no_insiste_sin_fin(self):
+        self.rutas["audio/transcriptions"] = resp(429, b"{}")
+        with self.assertRaises(fuente.CupoWhisper) as c:
+            self.transcribir(10)
+        self.assertEqual(self.dormidos, [60.0, 180.0])
+        self.assertGreaterEqual(c.exception.espera, 1200)
+        # Un cupo que siempre dice «ya casi», tampoco
+        self.dormidos.clear()
+        self.rutas["audio/transcriptions"] = resp(429, b"{}", {"Retry-After": "2"})
+        with self.assertRaises(fuente.CupoWhisper):
+            self.transcribir(10)
+        self.assertEqual(self.dormidos, [4.0] * 3)
+
+    def test_los_fallos_del_servidor_siguen_como_antes(self):
+        self.rutas["audio/transcriptions"] = resp(503)
+        with self.assertRaises(fuente.FalloFuente) as c:
+            self.transcribir(10)
+        self.assertNotIsInstance(c.exception, fuente.CupoWhisper)
+        self.assertEqual(self.dormidos, [20.0, 20.0])
+
+    def test_lo_guardado_de_otro_audio_no_vale(self):
+        self.libre = 700.0
+        with self.assertRaises(fuente.CupoWhisper) as c:
+            self.transcribir(20)
+        previo = c.exception.progreso
+        for minutos, cambio in ((25, {}), (20, {"trozo_s": 1200}), (20, {"frases": [[1]]}), (20, {"trozos": 9}),
+                                (20, {"duraciones": [600.0, 480.0]})):
+            self.libre, self.trozos = 1800.0, []
+            self.transcribir(minutos, previo=dict(previo, **cambio))
+            self.assertEqual(self.trozos[0], 0, (minutos, cambio))
+        self.libre, self.trozos = 1800.0, []
+        self.transcribir(20, previo=previo)
+        self.assertEqual(self.trozos, [1])
+
+    # --- guardar y seguir en otra ronda ------------------------------------------------------------------------
+    def test_un_video_de_45_min_sale_en_dos_rondas(self):
+        vid, r = self.ronda()
+        self.assertEqual((vid, r, self.trozos), (self.VID, None, [0, 1, 2]))
+        x = self.x()
+        self.assertEqual((x["estado"], x["intentos"]), ("esperando", 0))    # (no gasta un intento)
+        self.assertGreater(principal.fecha(x["reintentar_en"]).timestamp(), self.reloj + 900)
+        self.assertEqual(len(principal.cargar(self.ruta)["parciales"]), 1)
+        self.assertNotIn("reservada", self.crudo())     # (sellado también en uno público)
+        self.assertFalse(os.path.exists(os.path.join(self.trabajo, "tmp", self.VID)))
+        self.assertEqual(len(self.textos), 1)
+        self.assertIn("llevo 3 de 5 partes", self.textos[0])
+        self.assertEqual(self.ronda(), ("", None))      # (aún no toca)
+        self.reloj = principal.fecha(x["reintentar_en"]).timestamp() + 60
+        self.assertEqual(self.ronda(), (self.VID, True))
+        self.assertEqual(self.trozos, [0, 1, 2, 3, 4])  # (ninguno dos veces)
+        self.assertEqual([a for a, _ in self.listo[-1]][::6], [0.0, 600.0, 1200.0, 1800.0, 2400.0])
+        self.assertEqual(self.x()["estado"], "preparado")
+        self.assertNotIn("parciales", principal.cargar(self.ruta))          # (limpio al terminar)
+        self.assertEqual(len(self.textos), 1)
+
+    def test_uno_de_90_min_pedido_a_mano_conserva_lo_pedido(self):
+        self.v["segundos"] = 5400
+        self.assertIsNone(self.procesar(a_mano=True, idiomas=["fr"]))
+        rondas = 0
+        while self.x()["estado"] == "esperando" and rondas < 10:
+            self.reloj = principal.fecha(self.x()["reintentar_en"]).timestamp() + 1
+            self.assertEqual(self.ronda()[0], self.VID)
+            rondas += 1
+        self.assertEqual((self.trozos, rondas), (list(range(9)), 2))
+        self.assertEqual((self.x()["estado"], self.x()["idiomas"]), ("preparado", ["fr"]))
+        self.assertEqual(len(self.textos), 1)
+
+    def test_tope_de_reanudaciones(self):
+        self.rutas["audio/transcriptions"] = resp(429, b"{}", {"Retry-After": "7200"})   # (el cupo del día)
+        rondas = 0
+        for _ in range(30):
+            if self.ronda()[0]:
+                rondas += 1
+            self.reloj += 3 * 3600
+        self.assertEqual(rondas, principal.TOPE_REANUDACIONES + 1)
+        self.assertEqual(self.x()["estado"], "error")
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.assertEqual(len(self.textos), 2)
+        self.assertIn("Whisper", self.textos[-1])
+
+    def test_se_limpia_al_descartar_y_al_caducar(self):
+        self.ronda()
+        self.reloj += 3600
+        self.v["privacidad"] = "private"
+        self.assertFalse(self.procesar())
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.v["privacidad"] = "public"
+        self.assertIsNone(self.procesar())
+        self.assertIn("parciales", principal.cargar(self.ruta))
+        e = principal.cargar(self.ruta)
+        e["videos"][self.VID]["estado"] = "descartado"
+        principal.guardar(e, self.ruta)
+        self.reloj += 4 * 86400
+        principal.mirar(CONF, self.ruta, lambda *_: None)
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+
+    def test_otro_fallo_a_medias_no_pierde_lo_transcrito(self):
+        self.ronda()
+        self.reloj += 3600
+        with mock.patch.object(fuente, "bajar_audio", side_effect=fuente.FalloFuente("HTTP Error 503")):
+            self.assertFalse(self.ronda()[1])
+        self.assertEqual((self.x()["estado"], self.x()["intentos"]), ("esperando", 1))
+        self.reloj += 3 * 3600
+        self.assertTrue(self.ronda()[1])
+        self.assertEqual(self.trozos, [0, 1, 2, 3, 4])
+
+    def test_si_cambia_la_clave_empieza_de_cero(self):
+        self.ronda()
+        self.reloj += 7200
+        with mock.patch.dict(os.environ, {"YT_CLIENT_SECRET": "otra"}):
+            self.assertIsNone(self.ronda()[1])
+        self.assertEqual(self.trozos, [0, 1, 2, 0, 1, 2])
+
+    # --- en Oculto --------------------------------------------------------------------------------------------
+    def cli(self, *args, evento=None):
+        r = TestTanda2._cli(self, *args, evento=evento)
+        self.salida += r[1] + "\n" + r[2]
+        return r
+
+    def oculto(self):
+        """Pedido a mano de un oculto de 45 min que se queda a medias."""
+        self.v = video(id=SECRETO_ID, titulo=SECRETO_TITULO, privacidad="unlisted", segundos=2700)
+        self.pq = os.path.join(self.trabajo, "paquete.bin")
+        self.arg = (f"--estado={self.ruta}", f"--trabajo={self.trabajo}", f"--paquete={self.pq}")
+        cod, gh, _ = self.cli("procesar", "--video=_oculto", *self.arg, "--a-mano", evento={
+            "modo": "procesar", "video": SECRETO_ID, "idiomas": "fr"})
+        self.assertEqual((cod, gh), (0, ""))
+        return next(iter(principal.cargar(self.ruta)["parciales"].values()))
+
+    def toca(self):
+        from idiomas import __main__ as cli
+        import io
+        from contextlib import redirect_stdout
+        gh, buf = os.path.join(self.d, "gh2"), io.StringIO()
+        open(gh, "w").close()
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": gh, "GITHUB_EVENT_PATH": ""}), redirect_stdout(buf):
+            cli._ronda(CONF, self.ruta)
+        with open(gh, encoding="utf-8") as f:
+            t = f.read()
+        self.salida += buf.getvalue() + t
+        return dict(x.split("=", 1) for x in t.splitlines())
+
+    def sin_rastro(self, *mas):
+        """Ni en el estado ni en la salida: tampoco descodificando lo sellado."""
+        import base64
+        sellos = [p["sello"] for p in (principal.cargar(self.ruta).get("parciales") or {}).values()]
+        todo = "\n".join([self.crudo(), *mas] + [x for x in self.salida.splitlines() if not x.startswith("::add-mask::")]
+                         + [base64.b64decode(s).decode("latin-1") for s in sellos])
+        for secreto in (SECRETO_ID, SECRETO_TITULO, "reservada", "Palabra", "Reservada"):
+            self.assertNotIn(secreto, todo)
+
+    def test_oculto_sigue_solo_y_no_deja_nada_a_la_vista(self):
+        p = self.oculto()
+        self.assertEqual(set(p), {"sello", "oculto", "estado", "reintentar_en", "reanudaciones", "actualizado"})
+        self.assertEqual(principal.cargar(self.ruta)["videos"], {})
+        self.sin_rastro()
+        self.assertEqual(len(self.textos), 1)
+        self.assertEqual(self.toca().get("video"), "")              # (aún no toca)
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        s = self.toca()
+        self.assertEqual((s["video"], s["oculto"]), ("_oculto", "1"))
+        self.assertLess(len(s["sigue"]), 600)
+        en_marcha = []                                              # (reservado mientras se hace)
+        p2 = mock.patch.object(fuente, "bajar_audio", lambda i, c: en_marcha.append(
+            [x["estado"] for x in principal.cargar(self.ruta)["parciales"].values()]) or "a.m4a")
+        p2.start()
+        self.addCleanup(p2.stop)
+        # Un evento de ronda no puede colar otro vídeo ni otras opciones
+        cod, gh, _ = self.cli("procesar", "--video=_oculto", *self.arg, f"--sigue={s['sigue']}", evento={
+            "modo": "mirar", "video": "otro0000001", "idiomas": "hi", "solo_titulos": "true"})
+        self.assertEqual((cod, gh), (0, "paquete=1\n"))
+        self.assertEqual((self.trozos, en_marcha), ([0, 1, 2, 3, 4], [["procesando"]]))
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.sin_rastro()
+        # Y «publicar», en su máquina, lo recibe por el mismo sello
+        visto = []
+        with mock.patch.object(principal, "publicar", lambda c, r, vid, t, **k: visto.append((vid, k["oculto"])) or True):
+            self.assertEqual(self.cli("publicar", "--video=_oculto", *self.arg, f"--sigue={s['sigue']}",
+                                      evento={"modo": "mirar"})[0], 0)
+            self.assertEqual(visto, [(SECRETO_ID, True)])
+            # (con un pedido a mano manda el evento, aunque llegue un sello)
+            self.cli("publicar", "--video=_oculto", *self.arg, f"--sigue={s['sigue']}",
+                     evento={"modo": "procesar", "video": "otro0000001"})
+            self.assertEqual(visto[1:], [("otro0000001", True)])
+        with open(os.path.join(self.trabajo, "salida", "_oculto", "publicar.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["idiomas"], ["fr"])       # (lo que se pidió)
+
+    def test_el_sello_de_otra_ejecucion_o_tocado_no_vale(self):
+        from idiomas import paquete
+        p = self.oculto()
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        s = self.toca()["sigue"]
+        for malo, env in ((s, {"GITHUB_RUN_ID": "78"}), (s[:-8] + "AAAAAAA=", {}), ("zzz", {}), (p["sello"], {})):
+            with mock.patch.dict(os.environ, env):
+                cod, _, _ = self.cli("publicar", "--video=_oculto", *self.arg, f"--sigue={malo}", evento={"modo": "mirar"})
+            self.assertIn("falta --video", str(cod))
+        texto = paquete.sellar({"a": 1}, "x")
+        self.assertEqual(paquete.abrir_sello(texto, "x"), {"a": 1})
+        self.assertNotEqual(texto, paquete.sellar({"a": 1}, "x"))
+        self.assertEqual(len(texto), len(paquete.sellar({"a": "más" * 500}, "x")))   # (el largo no se ve)
+        for t, c in ((texto, "y"), ("", "x"), (None, "x"), (texto[:100], "x"), ("ñ", "x")):
+            with self.assertRaises(paquete.FalloPaquete):
+                paquete.abrir_sello(t, c)
+
+    def test_oculto_que_se_programa_o_se_publica_a_medias(self):
+        p = self.oculto()
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        self.v["privacidad"] = "private"
+        self.assertEqual(self.toca().get("video"), "")
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.assertIn("No sigo", self.textos[-1])
+        self.sin_rastro()
+        # Publicado: lo lleva la ronda, con todos los idiomas y sin repetir lo transcrito
+        self.trozos.clear()
+        self.reloj += 7200
+        p = self.oculto()
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        self.v["privacidad"] = "public"
+        self.assertEqual(self.toca()["video"], SECRETO_ID)
+        self.assertTrue(self.procesar(vid=SECRETO_ID))
+        self.assertEqual(self.trozos, [0, 1, 2, 3, 4])
+        x = principal.cargar(self.ruta)["videos"][SECRETO_ID]
+        self.assertEqual(set(x["revisados"]), set(CONF["idiomas"]) | {"es"})
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+
+    def test_oculto_tope_reserva_pausa_y_abandono(self):
+        def cambiar(**k):
+            e = principal.cargar(self.ruta)
+            next(iter(e["parciales"].values())).update(k)
+            principal.guardar(e, self.ruta)
+        p = self.oculto()
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        cambiar(estado="procesando", actualizado=principal.iso(principal.ahora()))   # (otro trabajo lo lleva)
+        self.assertEqual(self.toca().get("video"), "")
+        self.assertIsNone(self.procesar(vid=SECRETO_ID, a_mano=True, oculto=True))
+        self.assertEqual(self.trozos, [0, 1, 2])
+        cambiar(estado="esperando")
+        e = principal.cargar(self.ruta)                             # (la conexión de casa, en pausa)
+        e["pausa_descarga_hasta"] = principal.iso(principal.ahora() + principal.timedelta(hours=1))
+        principal.guardar(e, self.ruta)
+        self.assertEqual(self.toca().get("video"), "")
+        e.pop("pausa_descarga_hasta")
+        principal.guardar(e, self.ruta)
+        with mock.patch.dict(os.environ, {"YT_PROXY": ""}):         # (sin proxy: ni avisa cada ronda ni lo pierde)
+            n = len(self.textos)
+            self.assertIsNone(self.procesar(vid=SECRETO_ID, a_mano=True, oculto=True, retoma=True))
+            self.assertEqual(len(self.textos), n)
+        self.assertIn("parciales", principal.cargar(self.ruta))
+        cambiar(reanudaciones=principal.TOPE_REANUDACIONES)
+        self.assertEqual(self.toca().get("video"), "")
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.assertIn("demasiadas veces", self.textos[-1])
+        self.reloj += 7200
+        self.oculto()
+        self.reloj += 4 * 86400
+        self.toca()
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.assertIn("lleva días", self.textos[-1])
+        self.sin_rastro()
+
+    def test_pedir_solo_titulos_no_pierde_lo_transcrito(self):
+        p = self.oculto()
+        cod, _, _ = self.cli("procesar", "--video=_oculto", *self.arg, "--a-mano", "--solo-titulos", evento={
+            "modo": "procesar", "video": SECRETO_ID, "solo_titulos": "true"})
+        self.assertEqual((cod, self.trozos), (0, [0, 1, 2]))
+        self.assertEqual(list(principal.cargar(self.ruta)["parciales"].values()), [p])
+
+    def test_oculto_que_falla_no_deja_nada(self):
+        p = self.oculto()
+        self.reloj = principal.fecha(p["reintentar_en"]).timestamp() + 60
+        s = self.toca()["sigue"]
+        with mock.patch.object(fuente, "bajar_audio", side_effect=fuente.FalloFuente("HTTP Error 503")):
+            cod, _, _ = self.cli("procesar", "--video=_oculto", *self.arg, f"--sigue={s}", evento={"modo": "mirar"})
+        self.assertEqual(cod, 1)
+        self.assertNotIn("parciales", principal.cargar(self.ruta))
+        self.sin_rastro()
+
+    def test_mezcla_de_lo_que_queda_a_medias(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mezclar_w", os.path.join(RAIZ, "herramientas", "mezclar.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        a, b = {"h:1": {"sello": "A", "reanudaciones": 0}}, {"h:2": {"sello": "B", "reanudaciones": 1}}
+        self.assertEqual(m.mezclar({}, {"parciales": a}, {"parciales": b})["parciales"], dict(a, **b))
+        base = {"parciales": dict(a, **b)}
+        self.assertEqual(m.mezclar(base, {"parciales": a}, dict(base, vistos=["x"])), {"parciales": a, "vistos": ["x"]})
+        self.assertNotIn("parciales", m.mezclar(base, {}, dict(base, vistos=["x"])))    # (acabado: no vuelve)
+
+    def test_workflow_pasa_el_sello_y_no_el_id(self):
+        import yaml
+        wf = yaml.safe_load(_leer_repo(".github", "workflows", "idiomas.yml"))["jobs"]
+        self.assertEqual(wf["ronda"]["outputs"]["sigue"], "${{ steps.toca.outputs.sigue }}")
+        for job, paso, de in (("ronda", "Español, títulos, subtítulos y doblaje", "steps.toca"),
+                              ("publicar", "Publicar en YouTube y avisar", "needs.ronda")):
+            p = next(x for x in wf[job]["steps"] if x.get("name") == paso)
+            self.assertEqual(p["env"]["SIGUE"], "${{ " + de + ".outputs.sigue }}")
+            self.assertIn('--sigue="$SIGUE"', p["run"])
+        # Las esperas de Whisper dejan sitio de sobra al resto del paso
+        p = next(x for x in wf["ronda"]["steps"] if x.get("id") == "procesar")
+        self.assertGreaterEqual(p["timeout-minutes"] - principal.ESPERAS_HASTA_MIN, 90)
+
+
+class TestRespaldoPorTandas(ConRed):
+    """Groq de respaldo para los textos: 8000 tokens por minuto, contando lo que se manda y lo que se pide."""
+    TPM = 8000
+
+    def setUp(self):
+        super().setUp()
+        self.llamadas = []
+        self.rutas["generativelanguage"] = resp(503)
+        self.rutas["api.groq.com"] = self.groq
+        p = mock.patch.dict(os.environ, {"GROQ_API_KEY": "q"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def groq(self, url, cab, datos, metodo):
+        """Como Groq: 413 si lo que se manda más lo que se pide pasa del límite; cortada si no cabe la respuesta."""
+        import re
+        d = json.loads(datos)
+        texto = "\n".join(m["content"] for m in d["messages"])
+        self.llamadas.append(d["max_tokens"])
+        if ia.tokens(texto) + d["max_tokens"] > self.TPM:
+            return resp(413, {"error": {"message": "Request too large"}})
+        ids = [int(i) for i in re.findall(r"^\[(\d+)\]", d["messages"][-1]["content"], re.M)]
+        if not ids:
+            return gemini({"ok": 1})
+        fr = {"frases": [{"id": i, "texto": self.traduce(i)} for i in ids]}
+        r = json.loads(gemini(fr).cuerpo)
+        if ia.tokens(json.dumps(fr, ensure_ascii=False)) > d["max_tokens"]:
+            r["choices"][0]["finish_reason"] = "length"
+        return resp(200, r)
+
+    def lista(self, n=130):
+        return [{"id": i, "ini": i * 5.0, "fin": i * 5.0 + 5, "texto": self.frase(i)} for i in range(1, n + 1)]
+
+    @staticmethod
+    def frase(i):
+        return f"Entramos en los ajustes de la consola y activamos la depuración por red, que es el paso número {i}."
+
+    def test_tokens_a_ojo_por_lo_alto(self):
+        self.assertGreaterEqual(ia.tokens("hola que tal estamos todos"), 7)
+        self.assertGreaterEqual(ia.tokens("नमस्ते"), 6)
+        self.assertGreaterEqual(ia.tokens("设置"), 2)
+        self.assertGreaterEqual(ia.tokens("🔥"), 3)
+        self.assertLess(ia.presupuesto(CONF), self.TPM)
+
+    def test_la_salida_que_se_pide_es_la_que_cabe(self):
+        contenido = "Texto del vídeo. " * 600
+        self.assertEqual(ia.pedir(CONF, "x", contenido, max_tokens=16000, registro=lambda *_: None), {"ok": 1})
+        self.assertEqual(self.llamadas, [ia.salida_respaldo(CONF, [{"content": "x"}, {"content": contenido}], 16000)])
+        self.assertLessEqual(self.llamadas[0] + ia.tokens(contenido), ia.presupuesto(CONF))
+        self.llamadas.clear()
+        ia.pedir(CONF, "x", "y", max_tokens=1000, registro=lambda *_: None)
+        self.assertEqual(self.llamadas, [1000])                     # (lo pequeño, igual que antes)
+        self.llamadas.clear()
+        with self.assertRaises(ia.FalloIA):                         # (no cabe de ninguna manera: ni se llama)
+            ia.pedir(CONF, "x", "largo " * 9000, registro=lambda *_: None)
+        self.assertEqual(self.llamadas, [])
+
+    def test_las_tandas_grandes_van_en_trozos_y_salen_todas(self):
+        lista = self.lista()
+        fr = "Nous entrons dans les réglages de la console et nous activons le débogage par le réseau, étape {}."
+        hi = "हम कंसोल की सेटिंग्स में जाते हैं और नेटवर्क के माध्यम से डिबगिंग को चालू करते हैं, यह चरण संख्या {} है।"
+        for idioma, t, minimo in (("fr", fr, 2), ("hi", hi, 4)):
+            ia.reiniciar()
+            self.llamadas.clear()
+            self.traduce = t.format
+            out = traducir.frases(CONF, lista, idioma, lambda *_: None)
+            self.assertEqual(out, [t.format(f["id"]) for f in lista])
+            self.assertTrue(minimo <= len(self.llamadas) <= 10, len(self.llamadas))
+            self.assertLess(max(self.llamadas), 8000)
+        ia.reiniciar()
+        self.llamadas.clear()
+        self.traduce = lambda i: self.frase(i).replace("depuración", "Depuración")
+        res = {}
+        out = traducir.corregir_espanol(CONF, lista, lambda *_: None, resumen=res)
+        self.assertTrue(all("Depuración" in f["texto"] for f in out))
+        self.assertEqual(res["fallo"], 0)
+        self.assertLess(max(self.llamadas), 8000)
+
+    def test_con_gemini_las_tandas_no_cambian(self):
+        pedidas = []
+
+        def g(url, cab, datos, metodo):
+            pedidas.append(json.loads(datos))
+            ids = [int(x[1:].split("]")[0]) for x in pedidas[-1]["messages"][-1]["content"].splitlines()]
+            return gemini({"frases": [{"id": i, "texto": self.frase(i)} for i in ids]})
+        self.rutas["generativelanguage"] = g
+        traducir.corregir_espanol(CONF, self.lista(), lambda *_: None)
+        self.assertEqual([p["max_tokens"] for p in pedidas], [16000, 16000])
+        self.assertEqual(self.llamadas, [])
+
+    def test_una_frase_que_no_cabe_no_se_queda_en_bucle(self):
+        self.traduce = lambda i: "Bonjour, nous allons dans les réglages de la console."
+        lista = self.lista(3)
+        lista[1]["texto"] = "palabra " * 6000
+        out = traducir.frases(CONF, lista, "fr", lambda *_: None)
+        self.assertEqual([bool(t) for t in out], [True, False, True])
+
+    def test_diagnostico_con_una_tanda_de_verdad(self):
+        import io
+        from contextlib import redirect_stdout
+
+        def corre():
+            buf = io.StringIO()
+            with redirect_stdout(buf), mock.patch.object(shutil, "which", lambda x: None):
+                principal.diagnostico(CONF, "", "resto")
+            return next(x for x in buf.getvalue().splitlines() if "Groq (respaldo de texto)" in x)
+        with mock.patch.dict(os.environ, {"YT_PROXY": "", "GEMINI_API_KEY": ""}):
+            linea = corre()
+            self.assertTrue(linea.startswith("✅"), linea)
+            self.assertIn("tokens de salida", linea)
+            self.assertEqual(len(self.llamadas), len(CONF["ia"]["modelos_respaldo"]))
+            self.assertGreater(min(self.llamadas), 3000)
+            self.assertLess(max(self.llamadas), 8000)
+            ia.reiniciar()
+            self.TPM = 4000                                         # (si Groq baja el límite, se nota)
+            self.assertTrue(corre().startswith("❌"))
+
+
 if __name__ == "__main__":
     unittest.main()

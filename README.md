@@ -35,7 +35,9 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    no se llama a YouTube; solo audio, con calma entre peticiones). Si en el OMV responde el contenedor de PO
    tokens (`bgutil-ytdlp-pot-provider`, puerto 4416, por Tailscale y sin pasar por el proxy), yt-dlp lo usa; si no,
    sigue sin él. Whisper (Groq, gratis) lo transcribe con el
-   vocabulario del canal. Las frases se juntan en trozos naturales de 3 a 8 s.
+   vocabulario del canal, en trozos de 10 min. El plan gratis da 30 min de audio por hora y 2 h al día: si hay que esperar
+   poco (hasta 15 min), espera; si no, guarda lo hecho (cifrado, `parciales` en `estado.json`) y sigue sola en otra ronda,
+   hasta 6 veces, sin gastar un intento. Las frases se juntan en trozos naturales de 3 a 8 s.
 3. **Traducción** (Gemini con la clave propia, nivel gratis):
    - título (≤ 100 caracteres) y descripción, con todos los enlaces, capítulos y hashtags intactos (si falta
      alguno, se pide a otro modelo; si solo se pasa de largo, se pide que lo acorte). Aquí van primero 3.8 Flash y
@@ -43,7 +45,8 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    - subtítulos frase a frase, ajustados a los segundos que dura cada frase, para que el doblaje quepa (aquí,
      primero 3.5 y 3.1 Flash-Lite, que tienen más cupo).
    - si fallan todos los Gemini, **respaldo con Groq** (`GROQ_API_KEY`, gratis: `openai/gpt-oss-120b` y
-     `qwen/qwen3.8-27b`). Con Groq libre no se espera a un Gemini saturado: se salta al momento.
+     `qwen/qwen3.8-27b`). Con Groq libre no se espera a un Gemini saturado: se salta al momento. Da 8000 tokens
+     por minuto (`respaldo_tpm`), así que las tandas de frases van en trozos que quepan.
 4. **Doblaje** (edge-tts, voces neuronales de Microsoft sin clave):
    - cada frase suena en el segundo en que la dice Juan;
    - si no cabe, se acelera como mucho ×1,24 y, si aun así no cabe, la siguiente espera en vez de pisarse;
@@ -101,7 +104,8 @@ Actions → **idiomas** → *Run workflow*:
 Tienes dos opciones, ambas en **modo discreto** (ni su id ni su título salen en el registro de Actions con
 `::add-mask::`, ni en la rama `estado`; a GitHub solo va, 1 día, el paquete cifrado entre los dos trabajos; en «vistos» se guarda solo una huella HMAC,
 y solo si algo quedó subido a YouTube: `h:…` si se hizo entero, para que la ronda no lo repita al publicarse, o `t:…` si
-solo tiene los títulos o la cuota de YouTube lo dejó a medias, para que al publicarse la ronda haga el resto):
+solo tiene los títulos o la cuota de YouTube lo dejó a medias, para que al publicarse la ronda haga el resto. Si la
+transcripción se queda a medias por el cupo de Whisper, lo hecho y su id esperan cifrados en la rama hasta que la ronda acaba):
 
 - **Flujo completo (Oculto → Programado):**
   1. Sube el vídeo en **Oculto** (no Privado ni Programado: así `yt-dlp` puede bajarlo sin cookies).
