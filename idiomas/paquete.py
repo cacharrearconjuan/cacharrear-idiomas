@@ -8,6 +8,7 @@ solo dice, de 4 en 4 MB, cuánto ocupa).
 Solo biblioteca estándar (el trabajo que publica corre con python -S). Subclaves por HMAC-SHA256 de YT_CLIENT_SECRET;
 flujo SHAKE-256(clave + nonce + n.º de bloque) y, sobre todo lo cifrado, HMAC-SHA256 (se comprueba antes de
 descifrar). Va atado a la ejecución de Actions y al vídeo: el paquete de otra no vale."""
+import base64
 import hashlib
 import hmac
 import json
@@ -15,10 +16,13 @@ import os
 import re
 import shutil
 import struct
+import zlib
 
 MAGIA = b"IDPQ1\n"
 BLOQUE = RELLENO = 4 * 1024 * 1024
 TOPE = 1024 * 1024 * 1024
+# Los textos sellados (`sellar`): otra cabecera y otras subclaves; el largo solo se ve de 32 en 32 KB (o de `relleno`)
+MAGIA_SELLO, RELLENO_SELLO, TOPE_SELLO = b"IDSL1\n", 32 * 1024, 8 * 1024 * 1024
 # Lo único que puede llevar dentro (al abrirlo no se crea ningún otro archivo, ni en otra carpeta)
 NOMBRES = re.compile(r"publicar\.json|titulos_y_descripciones\.json|LEEME_SUBIR\.txt|"
                      r"subtitulos_[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?\.srt|audio_[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?\.m4a")
@@ -49,6 +53,45 @@ def _firma(nonce, cifrado, contexto):
     m = hmac.new(_clave(b"mac"), MAGIA + struct.pack(">I", len(c)) + c + nonce, hashlib.sha256)
     m.update(cifrado)
     return m.digest()
+
+
+def _firma_sello(nonce, cifrado, contexto):
+    c = str(contexto).encode("utf-8")
+    m = hmac.new(_clave(b"sello-mac"), MAGIA_SELLO + struct.pack(">I", len(c)) + c + nonce, hashlib.sha256)
+    m.update(cifrado)
+    return m.digest()
+
+
+def sellar(datos, contexto, relleno=RELLENO_SELLO):
+    """`datos` (JSON) → texto cifrado que se puede dejar a la vista (estado.json, salidas de Actions). Mismo cifrado que
+    el paquete, pero sin atarlo a la ejecución: lo tiene que poder abrir la ronda siguiente. `contexto`: para qué es (el
+    sello de otra cosa no vale)."""
+    z = zlib.compress(json.dumps(datos, ensure_ascii=False).encode("utf-8"), 9)
+    claro = struct.pack(">I", len(z)) + z
+    claro += bytes(-len(claro) % relleno)
+    nonce = os.urandom(16)
+    cifrado = _flujo(_clave(b"sello-cifrado"), nonce, claro)
+    return base64.b64encode(MAGIA_SELLO + nonce + _firma_sello(nonce, cifrado, contexto) + cifrado).decode("ascii")
+
+
+def abrir_sello(texto, contexto):
+    """Lo que se selló, o FalloPaquete si lo han tocado, es de otra cosa o cambió la clave."""
+    try:
+        todo = base64.b64decode(str(texto or ""), validate=True)
+    except ValueError:
+        raise FalloPaquete("el texto sellado no se entiende") from None
+    m = len(MAGIA_SELLO)
+    nonce, firma, cifrado = todo[m:m + 16], todo[m + 16:m + 48], todo[m + 48:]
+    if (todo[:m] != MAGIA_SELLO or len(firma) != 32
+            or not hmac.compare_digest(firma, _firma_sello(nonce, cifrado, contexto))):
+        raise FalloPaquete("el texto sellado no vale o está dañado")
+    claro = _flujo(_clave(b"sello-cifrado"), nonce, cifrado)
+    try:
+        d = zlib.decompressobj()
+        z = d.decompress(claro[4:4 + struct.unpack(">I", claro[:4])[0]], TOPE_SELLO)
+        return json.loads(z)
+    except (struct.error, zlib.error, ValueError):
+        raise FalloPaquete("el texto sellado no se entiende") from None
 
 
 def cerrar(carpeta, archivo, contexto):

@@ -481,6 +481,17 @@ def _puede_partir(conf, err):
     return any(m not in agotados for m in vivos)
 
 
+def _salida(fs, factor):
+    """Tokens que ocupará la respuesta a una tanda de frases: su texto (`factor`: cuánto crece) y el JSON de cada una."""
+    return int(sum(ia.tokens(f["texto"]) * factor + 16 for f in fs)) + 300
+
+
+def _en_trozos(fs, cabe):
+    """La tanda, en trozos que quepan en el respaldo (siempre más pequeños que ella)."""
+    n = min(len(fs) - 1, max(1, int(len(fs) * cabe * 0.95)))
+    return [fs[k:k + n] for k in range(0, len(fs), n)]
+
+
 def corregir_espanol(conf, lista, registro=print, resumen=None):
     """La transcripción en español, revisada antes de nada (ortografía, tildes, puntuación, nombres técnicos): es la
     base de los subtítulos en español, de las traducciones y, en YouTube, de su doblaje automático. Devuelve la lista
@@ -510,8 +521,15 @@ def corregir_espanol(conf, lista, registro=print, resumen=None):
             if len(ids & vistos) < 0.8 * len(ids):
                 raise ia.FalloIA(f"faltan {len(ids - vistos)} de {len(ids)} frases")
         try:
-            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro,
+                         salida=_salida(fs, 1.1))
         except ia.FalloIA as ex:
+            if isinstance(ex, ia.NoCabe) and len(fs) > 1:
+                trozos = _en_trozos(fs, ex.cabe)
+                registro(f"[español] respaldo: la tanda de {len(fs)} va en {len(trozos)}")
+                for t in trozos:
+                    tanda(t)
+                return
             if len(fs) > 8 and _puede_partir(conf, ex):
                 registro(f"[español] la tanda de {len(fs)} no salió ({str(ex)[:80]}); la parto en dos")
                 tanda(fs[:len(fs) // 2])
@@ -577,8 +595,15 @@ def frases(conf, lista, idioma, registro=print):
             if len(malas) > max(1, len(fs) // 5):
                 raise ia.FalloIA(f"{len(malas)} frases sin traducir a {idioma}")
         try:
-            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro)
+            o = ia.pedir(conf, sistema, contenido, validar=validar, max_tokens=16000, registro=registro,
+                         salida=_salida(fs, 2.0 if idioma in CORTO else 1.3))
         except ia.FalloIA as ex:
+            if isinstance(ex, ia.NoCabe) and len(fs) > 1:
+                trozos = _en_trozos(fs, ex.cabe)
+                registro(f"[traducir] {idioma}: respaldo: la tanda de {len(fs)} va en {len(trozos)}")
+                for t in trozos:
+                    tanda(t)
+                return
             # Una tanda que no sale (cortada, JSON roto…) se parte en dos antes de rendirse; una pequeña que aun así
             # no sale se queda sin traducir (solo esas frases) y el idioma sigue
             if ia.sin_claves(conf):

@@ -7,7 +7,8 @@ Flash delante, para títulos y revisiones, que son pocas llamadas y donde un Fla
 - 429 del día («PerDay»): ese modelo, fuera hasta que acabe el trabajo;
 - 503 (saturado) o 404: al siguiente.
 Si fallan todos los de Gemini, respaldo con Groq (GROQ_API_KEY, la misma de Whisper; ia.modelos_respaldo), con
-las mismas reglas.
+las mismas reglas. Groq gratis da 8000 tokens por minuto y modelo, contando lo que se manda y la salida que se pide: se
+pide solo la que cabe, y a quien puede partir su encargo (las tandas de frases) se le dice en qué parte cabe (NoCabe).
 """
 import json
 import os
@@ -21,6 +22,17 @@ class FalloIA(Exception):
     def __init__(self, texto, espera=None):
         super().__init__(texto)
         self.espera = espera
+
+
+class NoCabe(FalloIA):
+    """El encargo entero no cabe en una llamada al respaldo. `cabe`: la parte que sí (entre 0 y 1)."""
+    def __init__(self, texto, cabe):
+        super().__init__(texto)
+        self.cabe = cabe
+
+
+MARGEN_TPM = 0.92                                   # (los tokens se calculan a ojo: que sobre algo)
+SALIDA_MIN = 400                                    # con menos salida que esto, ni se pide
 
 
 ESTADO = {"ultima": {}, "agotados": set(), "enfria": {}, "clave_mal": False, "clave_mal_respaldo": False}
@@ -125,6 +137,25 @@ def separacion(conf, modelo):
     return float(conf["ia"].get("separacion_flash_s", 13))
 
 
+def tokens(texto):
+    """Tokens de un texto, a ojo y por lo alto (sin librerías): 3 letras por token en ASCII; en lo demás (tildes, hindi,
+    chino, cirílico…), uno por letra, y tres por emoji."""
+    t = str(texto or "")
+    ascii_ = sum(1 for ch in t if ch < "\x80")
+    emojis = sum(1 for ch in t if ch > "\uffff")
+    return ascii_ // 3 + 1 + (len(t) - ascii_ - emojis) + 3 * emojis
+
+
+def presupuesto(conf):
+    """Tokens que se pueden gastar en una llamada al respaldo, entre lo que se manda y lo que se pide."""
+    return int(float(conf["ia"].get("respaldo_tpm", 8000)) * MARGEN_TPM)
+
+
+def salida_respaldo(conf, mensajes, max_tokens):
+    """El max_tokens de una llamada al respaldo: lo que queda del presupuesto tras lo que se manda."""
+    return min(int(max_tokens), presupuesto(conf) - sum(tokens(m.get("content")) + 8 for m in mensajes))
+
+
 def _espera_429(valor, separacion=0):
     try:
         pide = float(valor or 0)
@@ -134,8 +165,11 @@ def _espera_429(valor, separacion=0):
 
 
 def _llamar(conf, modelo, mensajes, max_tokens):
-    if _es_respaldo(conf, modelo):                 # (Groq: su dirección, su clave y como mucho 8000 de salida)
-        url, llave, max_tokens = conf["ia"]["respaldo_url"], clave_respaldo(), min(max_tokens, 8000)
+    if _es_respaldo(conf, modelo):                 # (Groq: su dirección, su clave y la salida que cabe en el minuto)
+        url, llave = conf["ia"]["respaldo_url"], clave_respaldo()
+        max_tokens = salida_respaldo(conf, mensajes, max_tokens)
+        if max_tokens < SALIDA_MIN:
+            raise FalloIA("el texto es demasiado largo para el respaldo")
     else:
         url, llave = conf["ia"]["url"], clave()
     datos = {"model": modelo, "temperature": 0.3, "max_tokens": max_tokens, "messages": mensajes}
@@ -148,12 +182,11 @@ def _llamar(conf, modelo, mensajes, max_tokens):
         raise FalloIA(f"clave rechazada (HTTP {r.status})")
     if r.status == 429:
         # Google suele decir la espera en el cuerpo («retryDelay": "37s») más que en Retry-After
-        # (y Groq, en el mensaje: «Please try again in 32.5s»)
-        m = re.search(r'(?:retryDelay"?\s*:\s*"?|try again in\s+)(\d+(?:\.\d+)?)s', r.texto, re.I)
+        # (y Groq, en el mensaje: «Please try again in 32.5s» o «1m2.5s»)
         # Un modelo con cupo 0 en el nivel gratis («limit: 0»): no hay nada que esperar
         sin_cupo = re.search(r'(?:"?limit"?|quota_limit_value)"?\s*[:=]\s*"?0\b', r.texto)
         raise FalloIA("cupo del día agotado (429)" if cupo_diario(r.texto) or sin_cupo else "cupo del minuto (429)",
-                      espera=r.cabecera("retry-after") or (m.group(1) if m else None))
+                      espera=red.segundos_espera(r))
     if not r.ok:
         detalle = ""
         if _es_respaldo(conf, modelo):             # (Groq dice el porqué en el cuerpo; sin claves ni direcciones)
@@ -176,9 +209,12 @@ def _llamar(conf, modelo, mensajes, max_tokens):
     return out
 
 
-def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=print, modelos=None, usar_respaldo=True):
+def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=print, modelos=None, usar_respaldo=True,
+          salida=None):
     """El JSON que devuelva el primer modelo que responda bien (de `modelos`, o de ia.modelos_texto; si ninguno, de
-    Groq salvo `usar_respaldo=False`). `validar(out)` puede lanzar FalloIA para probar el siguiente modelo."""
+    Groq salvo `usar_respaldo=False`). `validar(out)` puede lanzar FalloIA para probar el siguiente modelo.
+    `salida`: los tokens que se espera que ocupe la respuesta, si el encargo se puede partir: cuando toca Groq y no
+    cabe, NoCabe sin llegar a llamar."""
     modelos = list(modelos or conf["ia"]["modelos_texto"])
     mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": contenido}]
     motivos = []
@@ -197,6 +233,10 @@ def pedir(conf, sistema, contenido, validar=None, max_tokens=8000, registro=prin
                 raise
     else:
         motivos.append("Gemini: " + ("Google rechazó la clave" if ESTADO["clave_mal"] else "falta GEMINI_API_KEY"))
+    if hay_respaldo and salida and any(m not in ESTADO["agotados"] for m in respaldo):
+        libre = presupuesto(conf) - tokens(sistema) - 16
+        if tokens(contenido) + salida > libre:
+            raise NoCabe("no cabe de una vez en el respaldo", max(0.0, libre / (tokens(contenido) + salida)))
     if hay_respaldo:
         registro(f"[ia] respaldo Groq: {', '.join(respaldo)}")
         try:

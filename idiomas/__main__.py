@@ -3,7 +3,9 @@
 Lo que se escribe a mano al lanzar el workflow (el vídeo y los idiomas) se lee del evento de GitHub
 (GITHUB_EVENT_PATH) y no de variables de entorno: Actions enseña el `env:` de cada paso en el registro público.
 Un vídeo en Oculto pedido a mano (modo discreto) no pasa a los pasos siguientes por su id sino como «_oculto»: cada
-paso vuelve a leer el id del evento y lo enmascara (::add-mask::) antes de nada.
+paso vuelve a leer el id del evento y lo enmascara (::add-mask::) antes de nada. Si es la ronda la que sigue con uno que
+se quedó a medias (transcripciones largas), el evento no lo lleva: «toca» pasa su id sellado y atado a esta ejecución
+(`--sigue`), y se abre igual que el paquete.
 
 `--paquete`: con «procesar», deja lo preparado en ese archivo, cifrado (paquete.py), y borra la carpeta; con «publicar»,
 lo saca de ahí. Así van en dos máquinas distintas, y la que tiene la clave de edición no instala nada."""
@@ -24,9 +26,25 @@ def entradas():
         return {}
 
 
+def _contexto_sigue():
+    return "sigue|" + os.environ.get("GITHUB_RUN_ID", "")
+
+
 def _ronda(conf, ruta_estado):
-    """El vídeo de la ronda automática; si solo le faltan títulos, sin Tailscale, proxy ni ffmpeg."""
+    """El vídeo de la ronda automática; si solo le faltan títulos, sin Tailscale, proxy ni ffmpeg. Si no hay ninguno, el
+    que esté en Oculto con la transcripción a medias."""
     vid = principal.mirar(conf, ruta_estado)
+    if not vid:
+        try:
+            oculto = principal.oculto_a_medias(conf, ruta_estado)
+            if oculto:
+                principal.salida_github("sigue", paquete.sellar({"id": oculto}, _contexto_sigue(), 256))
+                principal.salida_github("oculto", "1")
+                principal.salida_github("video", "_oculto")
+                principal.salida_github("solo_titulos", "")
+                return
+        except Exception as ex:  # noqa: BLE001 (es de un vídeo oculto: ni traza ni datos; en la próxima ronda, otra vez)
+            print(f"[toca] fallo al mirar lo que quedó a medias ({type(ex).__name__})")
     principal.salida_github("video", vid)
     x = (principal.cargar(ruta_estado)["videos"].get(vid) or {}) if vid else {}
     principal.salida_github("solo_titulos", "1" if x.get("pendientes_titulos") else "")
@@ -40,6 +58,7 @@ def main():
     a.add_argument("--estado", default="_estado/estado.json")
     a.add_argument("--trabajo", default="trabajo")
     a.add_argument("--paquete", default="", help="archivo cifrado entre «procesar» y «publicar»")
+    a.add_argument("--sigue", default="", help="con --video=_oculto: el id sellado, si lo retoma la ronda")
     a.add_argument("--a-mano", action="store_true", help="pedido a mano: avisa si no vale y admite vídeos largos")
     a.add_argument("--solo-titulos", action="store_true", help="procesar: solo títulos y descripciones (sin audio)")
     a.add_argument("--solo-edicion", action="store_true", help="diagnóstico: solo la clave de edición")
@@ -87,9 +106,17 @@ def main():
     if x.modo == "mirar":
         principal.salida_github("video", principal.mirar(conf, x.estado))
         return
-    oculto = x.video == "_oculto"
-    if oculto:                                      # (el id de verdad, solo del evento, y enmascarado ya)
-        vid = youtube.id_de(ent.get("video"))
+    oculto, retoma = x.video == "_oculto", False
+    if oculto:                                      # (el id de verdad, solo del evento o sellado, y enmascarado ya)
+        retoma = bool(x.sigue) and ent.get("modo") != "procesar"
+        if retoma:
+            ent = {}                                # (en una ronda, lo demás del evento no va con este vídeo)
+            try:
+                vid = youtube.id_de(paquete.abrir_sello(x.sigue, _contexto_sigue()).get("id"))
+            except (paquete.FalloPaquete, AttributeError):
+                vid = ""
+        else:
+            vid = youtube.id_de(ent.get("video"))
         principal.enmascarar(vid)
     else:
         vid = youtube.id_de(x.video)
@@ -117,7 +144,7 @@ def main():
                                     [i.strip() for i in idiomas.split(",") if i.strip()] or None,
                                     a_mano=x.a_mano or oculto, oculto=oculto,
                                     forzar_solo_titulos=x.solo_titulos or str(ent.get("solo_titulos") or "").lower()
-                                    in ("1", "true"))
+                                    in ("1", "true"), retoma=retoma)
             if ok and x.paquete:
                 paquete.cerrar(salida, x.paquete, contexto)
                 shutil.rmtree(salida, ignore_errors=True)   # (en claro no queda nada en esta máquina)
@@ -128,6 +155,10 @@ def main():
         # Vídeo oculto: ni el error entero ni la traza al registro público (podrían citar su texto); solo el tipo,
         # y el aviso al grupo privado
         print(f"[{x.modo}] (oculto): fallo inesperado ({type(ex).__name__})")
+        try:
+            principal.quitar_parcial(x.estado, vid)
+        except Exception:  # noqa: BLE001 (caduca solo)
+            pass
         entregar.mandar(f"⚠️ 🌍 🔒 Fallo inesperado con el vídeo oculto ({x.modo}): {type(ex).__name__}. "
                         "Pídelo otra vez; si se repite, mira el código.")
         sys.exit(1)
