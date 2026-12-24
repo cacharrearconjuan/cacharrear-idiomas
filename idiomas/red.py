@@ -4,17 +4,54 @@
 no hubo respuesta). En las pruebas se sustituye `FALSO` por una función
 (url, cabeceras, datos, metodo) -> Resp.
 """
-import re
 import gzip
+import io
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+MAX_BYTES = 25 * 1024 * 1024
 FALSO = None          # pruebas: función(url, cabeceras, datos, metodo) -> Resp
+
+
+class _SinRedirecciones(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _leer_con_tope(stream, max_bytes):
+    datos = stream.read(max_bytes + 1)
+    if len(datos) > max_bytes:
+        return b"", True
+    return datos, False
+
+
+def _descomprimir_gzip(datos, max_bytes):
+    if not datos:
+        return b"", ""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(datos)) as gz:
+            out = gz.read(max_bytes + 1)
+    except (OSError, EOFError, zlib.error) as e:
+        return b"", f"gzip inválido ({type(e).__name__})"
+    if len(out) > max_bytes:
+        return b"", "respuesta demasiado grande"
+    return out, ""
+
+
+def _es_gzip(headers):
+    if not headers:
+        return False
+    for k, v in headers.items():
+        if k.lower() == "content-encoding" and "gzip" in str(v).lower():
+            return True
+    return False
 
 
 @dataclass
@@ -44,7 +81,8 @@ class Resp:
         return ""
 
 
-def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None):
+def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None,
+          max_bytes=MAX_BYTES, seguir_redirecciones=True):
     """`datos`: dict (se manda como JSON) o bytes. `form`: dict para x-www-form-urlencoded."""
     c = {"User-Agent": UA, "Accept-Encoding": "gzip"}
     if cabeceras:
@@ -60,19 +98,29 @@ def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None):
         return FALSO(url, c, cuerpo, metodo or ("POST" if cuerpo is not None else "GET"))
     try:
         req = urllib.request.Request(url, data=cuerpo, headers=c, method=metodo)
-        with urllib.request.urlopen(req, timeout=timeout) as f:
-            b = f.read()
-            if b and f.headers.get("Content-Encoding") == "gzip":   # (un 204 llega vacío)
-                b = gzip.decompress(b)
+        abrir = (urllib.request.urlopen if seguir_redirecciones
+                 else urllib.request.build_opener(_SinRedirecciones()).open)
+        with abrir(req, timeout=timeout) as f:
+            b, grande = _leer_con_tope(f, max_bytes)
+            if grande:
+                return Resp(0, b"", url, "respuesta demasiado grande")
+            if b and _es_gzip(f.headers):   # (un 204 llega vacío)
+                b, err_gz = _descomprimir_gzip(b, max_bytes)
+                if err_gz:
+                    return Resp(0, b"", url, err_gz)
             return Resp(f.status, b, f.geturl(), cabeceras=dict(f.headers))
     except urllib.error.HTTPError as e:
         b = b""
         try:
-            b = e.read()
-            if b and e.headers.get("Content-Encoding") == "gzip":
-                b = gzip.decompress(b)
+            b, grande = _leer_con_tope(e, max_bytes)
+            if grande:
+                b = b""
+            elif b and _es_gzip(e.headers):
+                b, err_gz = _descomprimir_gzip(b, max_bytes)
+                if err_gz:
+                    b = b""
         except Exception:
-            pass
+            b = b""
         return Resp(e.code, b, url, f"HTTP {e.code}", dict(e.headers or {}))
     except urllib.error.URLError as e:          # no llegó a conectar
         return Resp(0, b"", url, f"URLError: {type(e.reason).__name__}")
@@ -84,6 +132,8 @@ def sin_urls(texto):
     """Quita de un mensaje de error las direcciones enteras (las de googlevideo llevan la IP de casa y
     firmas): deja solo el nombre del servidor. Para Telegram, el estado y los registros públicos."""
     t = re.sub(r"https?://([^/\s)\]]+)[^\s)\]]*", r"\1/…", str(texto))
+    t = re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot<token>", t)
+    t = re.sub(r"([?&](?:key|api_key|access_token)=)[^&\s\"'<>]+", r"\1<key>", t, flags=re.I)
     t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "x.x.x.x", t)
     def tapar(m):
         s = m.group(0)

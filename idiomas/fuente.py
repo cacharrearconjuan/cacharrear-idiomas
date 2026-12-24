@@ -182,14 +182,34 @@ def _ytdlp(args, timeout=1800, stats_pot=None):
     return p
 
 
+_RE_BLOQUEO_YT = re.compile(
+    r"not a bot|page needs to be reloaded|Too Many|\b429\b|"
+    r"Requested format is not available|Only images are available", re.I)
+_RE_NO_REINTENTAR_MWEB = re.compile(
+    r"tiempo agotado|timed out|Tunnel connection failed|ProxyError|Connection refused|"
+    r"Private video|Video unavailable|members-only|max-filesize|File is larger", re.I)
+
+
 def bajar_audio(yt_id, carpeta):
     """El audio original del vídeo (solo audio, hasta 128 kbit/s) → ruta del archivo. Si YouTube no da el audio
     aparte (SABR, PO token), el formato 18 o un 360p como mucho, y nunca más de 250 MB: todo sale por la conexión
-    de casa."""
+    de casa. Si falla por bloqueo/extracción y hay PO tokens configurados, reintenta una vez con mweb."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", str(yt_id or "")):
         raise FalloFuente("eso no es un id de vídeo de YouTube")
-    _ytdlp(["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--max-filesize", "250M", "--no-playlist",
-            "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"])
+    args = ["-f", "ba[abr<=128]/ba/18/b[height<=360]", "--max-filesize", "250M", "--no-playlist",
+            "-o", os.path.join(carpeta, "original.%(ext)s"), f"https://www.youtube.com/watch?v={yt_id}"]
+    try:
+        _ytdlp(args)
+    except FalloFuente as ex:
+        msg = str(ex)
+        if not pot_url() or _RE_NO_REINTENTAR_MWEB.search(msg) or not _RE_BLOQUEO_YT.search(msg):
+            raise
+        for x in glob.glob(os.path.join(carpeta, "original.*")):
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+        _ytdlp(["--extractor-args", "youtube:player_client=mweb", *args])
     hechos = [x for x in glob.glob(os.path.join(carpeta, "original.*")) if not x.endswith((".part", ".ytdl"))]
     if not hechos:
         raise FalloFuente("yt-dlp no dejó el audio")

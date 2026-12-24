@@ -157,11 +157,28 @@ def _cambiar(ruta_estado, yt_id, cambio):
     return x
 
 
-def _fallo(yt_id, ruta_estado, motivo, conf, registro):
+def _categoria_error(motivo):
+    """Categoría genérica para logs/estado en modo discreto (sin texto libre de excepciones externas)."""
+    m = str(motivo or "").lower()
+    if _robot(motivo):
+        return "bloqueo de YouTube"
+    if "traducciones de youtube" in m or "youtube" in m:
+        return "error de YouTube"
+    if "tiempo agotado" in m or "timeout" in m:
+        return "tiempo agotado"
+    if "proxy" in m or "conexión" in m or "red" in m or "urlerror" in m:
+        return "error de red/proxy"
+    if "gemini" in m or "groq" in m or "subtítulo" in m:
+        return "error de IA/subtítulos"
+    return "error al procesar el vídeo"
+
+
+def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
     error = red.sin_urls(motivo)[:200]
+    publico = _categoria_error(motivo) if oculto else error
 
     def cambio(x):
-        x["error"] = error
+        x["error"] = publico
         x.pop("trabajo_id", None)
         if x.pop("rehaciendo", False):              # ya estaba hecho: se queda hecho (lo de YouTube sigue ahí)
             x["estado"] = "hecho"
@@ -188,7 +205,7 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro):
     elif x["estado"] == "hecho":
         entregar.mandar(f"⚠️ 🌍 No he podido rehacer los idiomas de «{x.get('titulo', yt_id)}»: {error_corto}. "
                         "Lo que ya estaba en YouTube sigue igual.")
-    registro(f"[procesar] {yt_id}: {error}")
+    registro(f"[procesar] {'(oculto)' if oculto else yt_id}: {publico}")
 
 
 def _robot(error):
@@ -227,12 +244,17 @@ def enmascarar(texto):
 def _tapar(registro, ocultar):
     """`registro` que nunca escribe el id ni el título de un vídeo oculto (el registro de Actions es público)."""
     ocultar = [t for t in ocultar if t]
+    patrones = []
+    for t in ocultar:
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", t):
+            patrones.append(re.compile(rf"https?://(?:www\.|m\.)?(?:youtu\.be/|youtube\.com/watch\?v=){re.escape(t)}[^\s)\]]*", re.I))
+        patrones.append(re.compile(re.escape(t), re.I))
 
     def reg(m):
-        m = red.sin_urls(m)
-        for t in ocultar:
-            m = m.replace(t, "(oculto)")
-        registro(m)
+        txt = str(m)
+        for p in patrones:
+            txt = p.sub("(oculto)", txt)
+        registro(red.sin_urls(txt))
     return reg
 
 
@@ -338,10 +360,11 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         shutil.rmtree(carpeta, ignore_errors=True)
         shutil.rmtree(salida, ignore_errors=True)
 
-    def fallar(motivo):
-        if discreto:                                # (al grupo privado sí: con su título)
+    def fallar(motivo, oculto=None):
+        es_oculto = discreto if oculto is None else bool(oculto)
+        if es_oculto:                                # (al grupo privado sí: con su título)
             m = red.sin_urls(motivo)[:200]
-            registro(f"[procesar] {m}")
+            registro(f"[procesar] (oculto): {_categoria_error(motivo)}")
             entregar.mandar(f"⚠️ 🌍 🔒 No he podido sacar los idiomas del vídeo oculto «{v['titulo']}»: "
                             f"{_explicar(m)}. Pídelo otra vez cuando quieras.")
             limpiar()

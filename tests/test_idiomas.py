@@ -2477,5 +2477,138 @@ class TestMejoras22Dic(ConRed):
         self.assertFalse(traducir._tecnica("Zorblaxis"))
 
 
+class TestSeguridadYMweb(unittest.TestCase):
+    def test_red_max_bytes_gzip_y_sin_urls(self):
+        import gzip
+        s = red.sin_urls('err api.telegram.org/bot12345:AbC-dE_1/send?key=XYZ99&x=1 "ok"')
+        self.assertIn("/bot<token>", s)
+        self.assertNotIn("12345:AbC-dE_1", s)
+        self.assertIn("?key=<key>&x=1", s)
+        self.assertIn('"ok"', s)
+        self.assertNotIn("XYZ99", s)
+        self.assertEqual(red._descomprimir_gzip(b"", 100), (b"", ""))
+        self.assertEqual(red._descomprimir_gzip(gzip.compress(b"hola"), 100), (b"hola", ""))
+        self.assertEqual(red._descomprimir_gzip(gzip.compress(b"a" * 500), 100)[1], "respuesta demasiado grande")
+        self.assertIn("gzip inválido", red._descomprimir_gzip(b"corrupto", 100)[1])
+
+        class FakeStream:
+            def __init__(self, d):
+                self.d = d
+
+            def read(self, n=-1):
+                return self.d[:n] if n >= 0 else self.d
+        self.assertEqual(red._leer_con_tope(FakeStream(b"12345"), 5), (b"12345", False))
+        self.assertEqual(red._leer_con_tope(FakeStream(b"123456"), 5), (b"", True))
+
+    def test_bajar_audio_reintenta_mweb_solo_con_pot_y_bloqueo(self):
+        import contextlib
+        import subprocess
+        d = tempfile.mkdtemp()
+        try:
+            cmds = []
+            intento = {"n": 0}
+
+            def fake_run(cmd, **kw):
+                cmds.append(list(cmd))
+                intento["n"] += 1
+                if intento["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "ERROR: Sign in to confirm you're not a bot")
+                out = os.path.join(d, "original.m4a")
+                with open(out, "wb") as f:
+                    f.write(b"ok")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            @contextlib.contextmanager
+            def fake_puente(*a, **k):
+                yield "http://127.0.0.1:4444"
+
+            env = {"YT_PROXY": "http://10.0.0.1:8888", "YT_POT_URL": "http://10.0.0.1:4416"}
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(shutil, "which", lambda x: "/usr/bin/yt-dlp"), \
+                    mock.patch.object(fuente, "_puente_pot", fake_puente), \
+                    mock.patch.object(subprocess, "run", fake_run):
+                ruta = fuente.bajar_audio("AbCdEfGhIjK", d)
+            self.assertTrue(ruta.endswith("original.m4a"))
+            self.assertEqual(len(cmds), 2)
+            self.assertNotIn("youtube:player_client=mweb", cmds[0])
+            # El segundo intento conserva --proxy y ambos --extractor-args
+            self.assertIn("--proxy", cmds[1])
+            self.assertIn("youtubepot-bgutilhttp:base_url=http://127.0.0.1:4444", cmds[1])
+            self.assertIn("youtube:player_client=mweb", cmds[1])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_bajar_audio_no_reintenta_mweb_sin_pot_o_error_no_bloqueo(self):
+        d = tempfile.mkdtemp()
+        try:
+            # 1) Sin YT_POT_URL → no reintenta
+            llamadas = []
+
+            def fail_bot(args):
+                llamadas.append(list(args))
+                raise fuente.FalloFuente("Sign in to confirm you're not a bot")
+            with mock.patch.dict(os.environ, {"YT_POT_URL": ""}, clear=False), \
+                    mock.patch.object(fuente, "_ytdlp", fail_bot):
+                with self.assertRaises(fuente.FalloFuente):
+                    fuente.bajar_audio("AbCdEfGhIjK", d)
+            self.assertEqual(len(llamadas), 1)
+            # 2) Con YT_POT_URL pero timeout / proxy / privado / max-filesize → no reintenta
+            for err in ("tiempo agotado en yt-dlp", "Tunnel connection failed",
+                        "Private video", "File is larger than max-filesize"):
+                llamadas.clear()
+
+                def fail_otro(args, msg=err):
+                    llamadas.append(list(args))
+                    raise fuente.FalloFuente(msg)
+                with mock.patch.dict(os.environ, {"YT_POT_URL": "http://10.0.0.1:4416"}, clear=False), \
+                        mock.patch.object(fuente, "_ytdlp", fail_otro):
+                    with self.assertRaises(fuente.FalloFuente):
+                        fuente.bajar_audio("AbCdEfGhIjK", d)
+                self.assertEqual(len(llamadas), 1, err)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_tapar_urls_y_titulo_case_insensitive(self):
+        logs = []
+        reg = principal._tapar(logs.append, ["AbCdEfGhIjK", "Mi Título Secreto"])
+        reg("Fallo en https://youtu.be/AbCdEfGhIjK?si=1 y mi título secreto!")
+        self.assertNotIn("AbCdEfGhIjK", logs[0])
+        self.assertNotIn("youtu.be/", logs[0])
+        self.assertNotIn("mi título secreto", logs[0].lower())
+        self.assertIn("(oculto)", logs[0])
+
+    def test_fallar_oculto_no_filtra_texto_libre_en_stdout_ni_estado(self):
+        d = tempfile.mkdtemp()
+        try:
+            ruta = os.path.join(d, "estado.json")
+            principal.guardar({"vistos": [], "videos": {}}, ruta)
+            v = video(id="oculto00002", titulo="Título Secreto Largo", privacidad="unlisted")
+            avisos, logs = [], []
+            with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                    mock.patch.object(youtube, "videos", lambda a, ids: [v]), \
+                    mock.patch.object(entregar, "mandar", avisos.append), \
+                    mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                    mock.patch.object(fuente, "bajar_audio", lambda *a: (_ for _ in ()).throw(
+                        fuente.FalloFuente("ERROR fragmento_secreto_desc: Sign in to confirm you're not a bot"))), \
+                    mock.patch.dict(os.environ, {"YT_PROXY": "x"}):
+                self.assertFalse(principal.procesar(CONF, ruta, v["id"], d, a_mano=True, oculto=True,
+                                                    registro=logs.append))
+            self.assertEqual(principal.cargar(ruta), {"vistos": [], "videos": {}})
+            texto_logs = "\n".join(logs)
+            self.assertNotIn("fragmento_secreto_desc", texto_logs)
+            self.assertNotIn("oculto00002", texto_logs)
+            self.assertIn("bloqueo de YouTube", texto_logs)
+            self.assertIn("Título Secreto Largo", avisos[-1])
+            self.assertIn("no es un robot", avisos[-1])
+            # Y _fallo(..., oculto=True) tampoco vuelca texto libre a estado.json ni stdout
+            logs.clear()
+            principal._fallo("h:abc", ruta, "ERROR descripcion_interna: timeout", CONF, logs.append, oculto=True)
+            self.assertNotIn("descripcion_interna", json.dumps(principal.cargar(ruta)))
+            self.assertNotIn("descripcion_interna", "\n".join(logs))
+            self.assertEqual(principal.cargar(ruta)["videos"]["h:abc"]["error"], "tiempo agotado")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
