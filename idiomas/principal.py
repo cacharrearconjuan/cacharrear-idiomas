@@ -3,8 +3,10 @@ paquete → YouTube y Telegram) y el diagnóstico. El estado (rama «estado», p
 de vídeos públicos y en qué punto va cada uno.
 
 Modo discreto (un vídeo en Oculto, pedido a mano para preparar sus idiomas antes de programarlo): ni su id ni su
-título van al estado, al registro público ni al paquete de GitHub; solo una huella (h:…) en «vistos» para que, cuando
-se publique, la ronda no lo repita. El título y los archivos van solo al grupo privado de Telegram."""
+título van al estado, al registro público ni al paquete de GitHub; solo una huella en «vistos»: h:… si se hizo entero
+(cuando se publique, la ronda no lo repite) o t:… si solo tiene los títulos y descripciones (`solo_titulos`) o la cuota
+de YouTube lo dejó a medias (cuando se publique, la ronda hace el resto sin rehacer esos títulos). El título y los
+archivos van solo al grupo privado de Telegram."""
 import hashlib
 import json
 import os
@@ -77,11 +79,14 @@ def salida_github(clave, valor):
             f.write(f"{clave}={valor}\n")
 
 
+MUERTO_MIN = 230   # minutos sin noticias de un trabajo para darlo por muerto (más que el tope del trabajo en Actions)
+
+
 def _toca(x, momento):
     r = fecha(x.get("reintentar_en"))
     if x.get("estado") in ("procesando", "preparado"):   # un trabajo que murió (tiempo agotado…): otra vez
         a = fecha(x.get("actualizado"))
-        return not a or momento - a >= timedelta(minutes=175)
+        return not a or momento - a >= timedelta(minutes=MUERTO_MIN)
     return x.get("estado") in ("pendiente", "esperando") and (not r or r <= momento)
 
 
@@ -98,15 +103,38 @@ def siguiente(e, conf, momento=None):
     return min(pend)[1] if pend else ""
 
 
-def huella_id(yt_id):
-    """Huella irreversible del id de un vídeo oculto (para «vistos», sin dar el id). Con clave (HMAC con
-    YT_CLIENT_SECRET, que tienen los dos pasos que la usan: «toca» y «publicar»): sin ella no se puede probar id por
-    id hasta dar con el bueno."""
+def vuelta_cuota(momento=None):
+    """Las 9:05 siguientes en España: la cuota diaria de YouTube se renueva a medianoche de California (las 9:00, o las
+    8:00 las pocas semanas al año en que no coinciden los cambios de hora)."""
+    try:
+        from zoneinfo import ZoneInfo
+        zona = ZoneInfo("Europe/Madrid")
+    except Exception:  # noqa: BLE001 (sin base de datos de husos: la hora de invierno, que nunca llega antes)
+        zona = timezone(timedelta(hours=1))
+    aqui = (momento or ahora()).astimezone(zona)
+    las = aqui.replace(hour=9, minute=5, second=0, microsecond=0)
+    if las <= aqui:
+        las += timedelta(days=1)                    # (hora de reloj: también el día del cambio de hora)
+    return las.astimezone(timezone.utc)
+
+
+def _esperar_cuota(x):
+    """Reintento cuando vuelva la cuota, sin gastar un intento (el que sumó la reserva se devuelve)."""
+    x["estado"] = "esperando"
+    x["intentos"] = max(0, int(x.get("intentos") or 0) - 1)
+    x["reintentar_en"] = iso(vuelta_cuota())
+
+
+def huella_id(yt_id, solo_titulos=False):
+    """Huella irreversible del id de un vídeo oculto (para «vistos», sin dar el id): h:… si se hizo entero, t:… si
+    solo tiene títulos (`solo_titulos`). Con clave (HMAC con YT_CLIENT_SECRET, que tienen los dos pasos que la usan:
+    «toca» y «publicar»): sin ella no se puede probar id por id hasta dar con el bueno."""
     import hmac
     clave = os.environ.get("YT_CLIENT_SECRET", "").encode("utf-8")
     if not clave and os.environ.get("GITHUB_ACTIONS"):   # (en GitHub, sin clave no hay huella: mejor fallar)
         raise RuntimeError("falta YT_CLIENT_SECRET para la huella de los vídeos ocultos")
-    return "h:" + hmac.new(clave or b"idiomas", str(yt_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    firma = hmac.new(clave or b"idiomas", str(yt_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return ("t:" if solo_titulos else "h:") + firma
 
 
 def mirar(conf, ruta_estado, registro=print):
@@ -119,17 +147,22 @@ def mirar(conf, ruta_estado, registro=print):
         raise youtube.FalloYouTube(f"la clave es de otro canal ({canal}), no de {conf['canal_nombre']}")
     primera = not e.get("desde")
     for v in lista:
-        if v["id"] in e["vistos"] or huella_id(v["id"]) in e["vistos"]:   # (huella: se preparó en Oculto)
+        if v["id"] in e["vistos"] or huella_id(v["id"]) in e["vistos"]:   # (huella: se preparó entero en Oculto)
             continue
         # Aún privado, oculto o sin emitir: ni se apunta (cuando salga público, se verá)
         if v["privacidad"] != "public" or v["emision"] != "none":
             continue
-        e["vistos"].append(v["id"])
+        # Ya público: su huella t:… (solo tenía los títulos) deja paso al id, y el vídeo se hace entero
+        t = huella_id(v["id"], solo_titulos=True)
+        con_titulos = t in e["vistos"]
+        e["vistos"] = [x for x in e["vistos"] if x != t] + [v["id"]]
         motivo = youtube.motivo_no_vale(v, conf)
         if primera or motivo:
             continue
         e["videos"][v["id"]] = {"estado": "pendiente", "titulo": v["titulo"][:150], "publicado": v["publicado"],
                                 "intentos": 0, "actualizado": iso(ahora())}
+        if con_titulos:                             # (los títulos que ya tiene no se vuelven a revisar)
+            e["videos"][v["id"]]["titulos_hechos"] = True
         registro(f"[mirar] nuevo: {v['id']} «{v['titulo'][:80]}»")
     if primera:
         e["desde"] = iso(ahora())
@@ -183,6 +216,8 @@ def _fallo(yt_id, ruta_estado, motivo, conf, registro, oculto=False):
         if x.pop("rehaciendo", False):              # ya estaba hecho: se queda hecho (lo de YouTube sigue ahí)
             x["estado"] = "hecho"
             x.pop("reintentar_en", None)
+        elif youtube.sin_cuota(error):
+            _esperar_cuota(x)
         elif int(x.get("intentos") or 0) >= int(conf.get("max_intentos", 4)):
             x["estado"] = "error"
         else:
@@ -267,7 +302,10 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     """Todo el paquete de un vídeo (para el paso «publicar»). True si quedó preparado; None si no había nada que
     hacer. `oculto` (o un vídeo en Oculto pedido a mano): modo discreto, ver arriba."""
     todos = list(conf["idiomas"])
-    raros = [c for c in (idiomas or []) if c not in conf["idiomas"]]
+    # «pt-br», «ZH-cn»… valen igual que «pt-BR» y «zh-CN» (y sin repetir)
+    por_minusculas = {c.lower(): c for c in todos}
+    idiomas = list(dict.fromkeys(por_minusculas.get(str(c).strip().lower(), c) for c in idiomas or []))
+    raros = [c for c in idiomas if c not in conf["idiomas"]]
     if raros:                                       # mejor avisar que ignorarlos en silencio
         entregar.mandar(f"🌍 No conozco estos idiomas: {', '.join(raros)[:200]}. Los que hay: {', '.join(todos)}.")
         # (al registro público, solo lo que parece un código de idioma: el campo es texto libre)
@@ -276,7 +314,16 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         return False
     e = cargar(ruta_estado)
     previo = e["videos"].get(yt_id) or {}
-    if not oculto and not a_mano and not idiomas and previo.get("pendientes_titulos"):
+    tras_cuota, ya_entregados = False, set()
+    if not oculto and not a_mano and not idiomas and previo.get("pendientes_cuota"):
+        # Ronda automática de un vídeo que se quedó a medias por la cuota de YouTube: solo los idiomas que faltan, y
+        # sin repetir los audios ni los capítulos que ya llegaron a Telegram
+        idiomas = [c for c in previo["pendientes_cuota"] if c in conf["idiomas"]]
+        tras_cuota = True
+        if previo.get("audio_entregado"):
+            ya_entregados = set(previo.get("doblados") or [])
+        registro(f"[procesar] lo que faltó por la cuota de YouTube: {', '.join(idiomas) or 'todo'}")
+    elif not oculto and not a_mano and not idiomas and previo.get("pendientes_titulos"):
         # Ronda automática de un vídeo al que le faltaron títulos: solo esos, sin bajar nada
         idiomas = [c for c in previo["pendientes_titulos"] if c in conf["idiomas"]]
         forzar_solo_titulos = True
@@ -454,6 +501,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     # (lo que subimos o corregimos nosotros ya pasó las reglas y la revisión: no se vuelve a revisar en cada pasada)
     corregidos_antes = set((x.get("en_youtube") or {}).get("corregidos") or []) | set(
         (x.get("en_youtube") or {}).get("titulos") or [])
+    if x.get("titulos_hechos"):                     # (los puso `solo_titulos` antes de publicarse)
+        corregidos_antes |= set(candidatos)
     nuevos, meta, corregir = [], {}, {}
     for c in candidatos:
         d = ya.get(youtube_edicion.normal(conf["idiomas"][c].get("yt") or c))
@@ -505,7 +554,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
         except ia.FalloIA as ex:
             avisos.append(f"{conf['idiomas'][c]['nombre']}: sin subtítulos ({str(ex)[:80]})")
     for c in con_texto:
-        if not conf["idiomas"][c].get("doblar") or c not in textos:
+        if not conf["idiomas"][c].get("doblar") or c not in textos or c in ya_entregados:
             continue
         try:
             from . import doblar
@@ -556,7 +605,7 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
                      doblados=sorted(set(x.get("doblados") or []) | set(doblados)))
         _cambiar(ruta_estado, yt_id, final)
     shutil.rmtree(carpeta, ignore_errors=True)
-    if frases and not solo_titulos:
+    if frases and not solo_titulos and not tras_cuota:
         try:
             from . import capitulos
             dur = int(v.get("segundos") or (frases[-1].get("fin") if isinstance(frases[-1], dict) else 0) or 0)
@@ -625,13 +674,21 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, so
         registro = _tapar(registro, [yt_id, info.get("titulo") if len(info.get("titulo") or "") >= 8 else ""])
     try:
         avisos = list(info.get("avisos") or [])
-        hecho = youtube_edicion.vacio()
+        hecho, sin_cuota = youtube_edicion.vacio(), False
+        h, t = (huella_id(yt_id), huella_id(yt_id, solo_titulos=True)) if discreto else ("", "")
+        if discreto and h in cargar(ruta_estado)["vistos"]:
+            info["completo_antes"] = True           # (ya se hizo entero: al publicarse no queda nada pendiente)
         if conf.get("publicar_en_youtube", True):
             hecho, av = youtube_edicion.publicar(
                 conf, yt_id, salida, info.get("completos") or [], registro,
                 idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
                 espanol=bool(info.get("espanol")), permitir_oculto=discreto,
                 permitir_privado=permitir_privado)
+            sin_cuota = youtube_edicion.CUOTA in av
+            if sin_cuota:                           # (cuándo se reintenta; de un oculto no se apunta nada: a mano)
+                luego = (". Pídelo otra vez a partir de las 9:05, cuando vuelva la cuota" if discreto else
+                         ". La ronda lo reintenta sola a partir de las 9:05")
+                av = [a + luego if a == youtube_edicion.CUOTA else a for a in av]
             avisos += av
             if not discreto:                        # (vídeo público: los avisos también van al registro; los de uno
                 for a in av:                        #  oculto pueden citar su texto: solo a Telegram)
@@ -656,12 +713,24 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, so
         faltan_tit = [] if discreto or not conf.get("publicar_en_youtube", True) else [
             c for c in info.get("idiomas") or []
             if not any(c in (hecho.get(k) or []) for k in ("titulos", "corregidos", "ya_estaban"))]
+        # Subtítulos del paquete que se quedaron sin subir (solo se reintentan si fue por la cuota)
+        faltan_sub = [c for c in info.get("completos") or [] if not any(
+            c in (hecho.get(k) or []) for k in ("subtitulos", "subtitulos_ya_estaban"))]
+        falta_es = bool(info.get("espanol") and not hecho.get("espanol") and not hecho.get("espanol_ya_estaba"))
         if discreto:
-            if ok or publicado:                     # (cuando se publique, la ronda lo reconoce por su huella)
+            # Cuando se publique, la ronda lo reconoce por su huella. Solo si quedó subido: que llegara el mensaje no
+            # basta (sin YouTube en config.json, lo entregado es lo de Telegram). En «solo títulos», que ya estuvieran
+            # puestos también vale
+            solo = bool(info.get("solo_titulos"))
+            if not conf.get("publicar_en_youtube", True):
+                puesto = ok
+            else:
+                puesto = publicado or bool(solo and hecho.get("ya_estaban"))
+            if puesto:
                 e = cargar(ruta_estado)
-                h = huella_id(yt_id)
-                if h not in e["vistos"]:
-                    e["vistos"] = (e["vistos"] + [h])[-300:]
+                if h not in e["vistos"]:            # (lo hecho entero no baja a «solo títulos»)
+                    marca = t if solo or sin_cuota else h
+                    e["vistos"] = ([y for y in e["vistos"] if y != t] + [marca])[-300:]
                     guardar(e, ruta_estado)
             registro(f"[publicar] (oculto): {'algo subido a YouTube' if publicado else 'nada subido a YouTube'}; "
                      f"Telegram {'sí' if ok else 'no'}")
@@ -675,7 +744,19 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, so
             era = x.pop("rehaciendo", False)
             x.pop("trabajo_id", None)
             x["actualizado"] = iso(ahora())
-            if ok and faltan_tit and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4)):
+            x.pop("pendientes_cuota", None)
+            entregado = bool(x.pop("audio_entregado", False)) or ok
+            if sin_cuota and (faltan_tit or faltan_sub or falta_es):
+                x.pop("pendientes_titulos", None)
+                if faltan_sub or falta_es:          # (hay que volver a sacar el texto; el audio entregado, no)
+                    x["pendientes_cuota"] = sorted(set(faltan_tit) | set(faltan_sub)) or list(info.get("idiomas") or [])
+                    if entregado:
+                        x["audio_entregado"] = True
+                else:                               # (solo títulos: sin bajar nada)
+                    x["pendientes_titulos"] = faltan_tit
+                x["error"] = "cuota diaria de YouTube agotada"
+                _esperar_cuota(x)
+            elif ok and faltan_tit and int(x.get("intentos") or 0) < int(conf.get("max_intentos", 4)):
                 # (solo títulos, en una hora: la ronda los rehace sin bajar el audio)
                 x["pendientes_titulos"] = faltan_tit
                 x["estado"] = "esperando"
@@ -699,6 +780,8 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, so
                 else:
                     x["estado"] = "esperando"
                     x["reintentar_en"] = iso(ahora() + timedelta(hours=1))
+            if x["estado"] == "hecho":
+                x.pop("titulos_hechos", None)
         _cambiar(ruta_estado, yt_id, final)
         registro(f"[publicar] {yt_id}: títulos nuevos {', '.join(hecho['titulos']) or 'ninguno'}; corregidos "
                  f"{', '.join(hecho['corregidos']) or 'ninguno'}; subtítulos {', '.join(hecho['subtitulos']) or 'ninguno'}"

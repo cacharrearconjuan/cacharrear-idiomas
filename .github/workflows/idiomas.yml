@@ -31,12 +31,16 @@ jobs:
   ronda:
     if: github.event_name == 'schedule' || inputs.modo == 'mirar' || inputs.modo == 'procesar'
     runs-on: ubuntu-latest
-    timeout-minutes: 170
+    # Más que la suma de los topes de los pasos (194) y lo que tardan los que no lo tienen; y menos que
+    # principal.MUERTO_MIN, que da por muerto un trabajo que no terminó
+    timeout-minutes: 220
     # Dos colas: las rondas (schedule y el «mirar» de cron-job.org, que también llega como workflow_dispatch) en
     # una, sin pisarse, y los pedidos a mano («procesar») en otra: una ronda nunca cancela un pedido que espera.
-    # Al guardar, el estado se mezcla
+    # Al guardar, el estado se mezcla. queue: max = los pedidos seguidos esperan todos su turno (sin eso, solo espera
+    # el último y los demás se cancelan)
     concurrency:
       group: idiomas-${{ inputs.modo == 'procesar' && 'procesar' || 'mirar' }}
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: write                     # solo para guardar la rama «estado»
@@ -46,6 +50,8 @@ jobs:
     # ni la acción de Tailscale ni la de subir el artefacto los ven
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false     # (estado.sh se identifica solo, con GH_TOKEN)
       - name: Traer el estado
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,6 +187,8 @@ jobs:
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"
@@ -232,6 +240,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"

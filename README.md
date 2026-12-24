@@ -54,14 +54,16 @@ Las miniaturas por idioma no se hacen (Juan las saca por su cuenta).
    (nunca borrar, nunca tocar el título original, la privacidad ni otra cosa); antes de escribir, comprueba que
    el vídeo es del canal y público; las traducciones que ya había (las de YouTube o las de Juan) van idénticas
    salvo las corregidas, y nunca si alguien las cambió en Studio desde la revisión; no sube subtítulos de un idioma
-   que ya los tiene; con la cuota del día agotada, para.
+   que ya los tiene, ni de un vídeo privado; con la cuota del día agotada, para.
 6. **Telegram** (bot de órdenes, **solo enviando**): qué se ha subido solo y lo que queda a mano (el audio de
    cada idioma doblado), con el enlace a Studio. Los audios (y el texto que no se pudo subir solo) llegan en un
    ZIP, o en varios de ≤ 48 MB. Si faltó algo, dice cómo relanzar solo eso (`idiomas=…`, y `solo_titulos=sí` si
    solo faltan títulos). El paquete entero queda 7 días en la ejecución de GitHub.
 7. **Autorreparación**: si en un vídeo público quedaron idiomas sin título ni descripción, se apuntan en
    `pendientes_titulos` y la ronda los reintenta cada hora (hasta `max_intentos`) solo con títulos: sin bajar el
-   audio, sin proxy ni ffmpeg, también durante la pausa de descargas.
+   audio, sin proxy ni ffmpeg, también durante la pausa de descargas. Si lo que faltó fue por la cuota diaria de
+   YouTube, la ronda lo reintenta a las 9:05 siguientes (hora de España) sin gastar un intento: solo títulos si es
+   lo único que falta, o los idiomas de `pendientes_cuota` (sin repetir los audios que ya llegaron a Telegram).
 
 ## Secretos (Settings → Secrets and variables → Actions)
 
@@ -88,7 +90,7 @@ Actions → **idiomas** → *Run workflow*:
   La clave de edición se comprueba en un trabajo aparte (`diagnostico_edicion`): sin pip, sin yt-dlp ni edge-tts,
   con `python -B -I -S`.
 - `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal; o programado/privado si marcas
-  `solo_titulos`). Opcional: `idiomas` (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español
+  `solo_titulos`). Opcional: `idiomas` (p. ej. `fr,hi`; da igual `pt-br` que `pt-BR`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español
   ya está subido, ni baja el audio. Con `solo_titulos` marcado, solo títulos y descripciones de esos idiomas: sin
   proxy, sin audio, sin subtítulos y sin doblaje.
 - `mirar`: lo mismo que hace solo cada 30 min.
@@ -96,8 +98,9 @@ Actions → **idiomas** → *Run workflow*:
 ### Preparar un vídeo antes de programarlo
 
 Tienes dos opciones, ambas en **modo discreto** (ni su id ni su título salen en el registro de Actions con
-`::add-mask::`, ni en la rama `estado`, ni hay artefacto en GitHub; se guarda solo la huella HMAC `h:…` en
-«vistos» para que la ronda no lo repita al publicarse):
+`::add-mask::`, ni en la rama `estado`, ni hay artefacto en GitHub; en «vistos» se guarda solo una huella HMAC,
+y solo si algo quedó subido a YouTube: `h:…` si se hizo entero, para que la ronda no lo repita al publicarse, o `t:…` si
+solo tiene los títulos o la cuota de YouTube lo dejó a medias, para que al publicarse la ronda haga el resto):
 
 - **Flujo completo (Oculto → Programado):**
   1. Sube el vídeo en **Oculto** (no Privado ni Programado: así `yt-dlp` puede bajarlo sin cookies).
@@ -110,6 +113,8 @@ Tienes dos opciones, ambas en **modo discreto** (ni su id ni su título salen en
      doblaje) para traducir/revisar `localizations` en modo discreto.
   3. En `publicar` se verifica con seguridad cero-confianza desde `GITHUB_EVENT_PATH` que realmente se pidió
      `modo=procesar` y `solo_titulos=true` (y que el paquete no contiene subtítulos).
+  4. Cuando se publique, la ronda hace sola lo que falta (español, subtítulos, doblaje y capítulos) y respeta los
+     títulos ya puestos.
 
 Un vídeo privado o ya programado sin `solo_titulos` se rechaza (avisa de ponerlo en Oculto o marcar `solo_titulos`).
 
@@ -120,12 +125,12 @@ Un vídeo privado o ya programado sin `solo_titulos` se rechaza (avisa de ponerl
   exclusivamente con `solo_titulos: true`). En el estado y los registros no hay nada de vídeos privados u ocultos,
   ni direcciones de googlevideo, ni la IP de casa (`::add-mask::`, `sin_urls`), ni claves.
 - Sin cookies de YouTube en la nube. Acciones fijadas por SHA y permisos mínimos; los secretos solo en los pasos
-  que los usan.
+  que los usan; yt-dlp y ffmpeg arrancan con un entorno mínimo, sin ninguno.
 - Lo que se escribe a mano al lanzar el workflow (vídeo, idiomas) lo lee Python del propio evento
   (`GITHUB_EVENT_PATH`), nunca de `env:`, porque Actions enseña el `env:` de cada paso en el registro público.
   A los pasos siguientes solo pasa un id ya comprobado (público y del canal) o «_oculto».
 - Dos colas en Actions: las rondas (cron-job.org y la de cada 3 h) en una y los pedidos a mano en otra, para que
-  una ronda nunca cancele un pedido que espera.
+  una ronda nunca cancele un pedido que espera. Los pedidos seguidos esperan todos su turno (`queue: max`).
 - Sin el proxy de casa, el trabajo sale sin gastar un intento del vídeo. Si YouTube pide «no soy un robot», se
   para de bajar vídeos (todos, no solo ese) durante `pausa_robot_h` (8 h; los pedidos a mano no esperan). Antes de
   bajar nada se leen las traducciones que ya tiene YouTube: si no se pueden leer, no se gasta ni proxy ni IA.

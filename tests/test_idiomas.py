@@ -719,7 +719,7 @@ class TestEdicionYouTube(ConRed):
         ye, i = self.ye, "abcdefghijk"
         self.assertTrue(ye._permitida("GET", f"{ye.API}/videos?part=snippet,status,localizations&id={i}", i))
         self.assertTrue(ye._permitida("PUT", f"{ye.API}/videos?part=localizations", i))
-        self.assertTrue(ye._permitida("POST", f"{ye.SUBIR}/captions?part=snippet&uploadType=multipart", i))
+        self.assertTrue(ye._permitida("POST", f"{ye.SUBIR}/captions?part=snippet&uploadType=multipart", i, "public"))
         for metodo, url in (("DELETE", f"{ye.API}/videos?id={i}"), ("PUT", f"{ye.API}/videos?part=snippet"),
                             ("PUT", f"{ye.API}/videos?part=localizations,status"),
                             ("PUT", f"{ye.API}/captions?part=snippet"), ("DELETE", f"{ye.API}/captions?id=x"),
@@ -844,7 +844,8 @@ class TestEdicionYouTube(ConRed):
             items = [{"snippet": {"language": "fr", "trackKind": "standard"}}] if posts else []
             return resp(200, {"items": items})
         self.rutas["/captions?"] = c
-        self.assertTrue(self.ye.publicar_subtitulo("t", "abcdefghijk", "fr", srt, registro=lambda *_: None))
+        self.assertTrue(self.ye.publicar_subtitulo("t", "abcdefghijk", "fr", srt, registro=lambda *_: None,
+                                                   privacidad="public"))
         self.assertEqual(len(posts), 1)                         # entró: no se repite
         self.assertEqual(listas[0], 2)
 
@@ -1616,7 +1617,7 @@ class TestParcheGemini(ConRed):
         self.assertEqual(ye.publicar_subtitulo("t", "abcdefghijk", "es-ES", srt,
                                                [("es-ES", "standard")]), "ya_estaba")
         self.rutas["upload/youtube"] = resp(200, {"id": "c"})
-        self.assertEqual(ye.publicar_subtitulo("t", "abcdefghijk", "es-ES", srt, []), "subido")
+        self.assertEqual(ye.publicar_subtitulo("t", "abcdefghijk", "es-ES", srt, [], privacidad="public"), "subido")
         textos = []
         sal = os.path.join(d, "abcdefghijk")
         os.makedirs(sal)
@@ -2912,7 +2913,7 @@ class TestProgramadosSoloTitulos(ConRed):
                 self.assertTrue(principal.procesar(CONF, ruta, vid, trabajo, ["en"], a_mano=True, oculto=True,
                                                    forzar_solo_titulos=True, registro=logs.append))
                 self.assertTrue(principal.publicar(CONF, ruta, vid, trabajo, registro=logs.append, oculto=True))
-                huella_esperada = principal.huella_id(vid)
+                huella_esperada = principal.huella_id(vid, solo_titulos=True)   # (t:…, no la de hecho entero)
 
             self.assertEqual(len(puts), 1)
             self.assertEqual(caps, [])
@@ -3003,6 +3004,334 @@ class TestProgramadosSoloTitulos(ConRed):
                 self.assertEqual(caps, [])
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+class TestTanda1(ConRed):
+    """Programados con solo_titulos, cuota de YouTube, cola, entorno de los programas externos e idiomas."""
+    VID = "progra00001"
+    ENV = {"YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c",
+           "YT_REFRESH_TOKEN_IDIOMAS": "e", "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1",
+           "GITHUB_EVENT_PATH": "", "GITHUB_ACTIONS": ""}
+
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.ruta, self.trabajo = os.path.join(self.d, "estado.json"), os.path.join(self.d, "trabajo")
+        p = mock.patch.dict(os.environ, self.ENV)
+        p.start()
+        self.addCleanup(p.stop)
+        self.textos = []
+
+    def _estado(self, vistos=(), videos=None):
+        principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": list(vistos), "videos": videos or {}}, self.ruta)
+
+    def _x(self):
+        return principal.cargar(self.ruta)["videos"][self.VID]
+
+    def _mirar(self, v):
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "subidas", lambda a, n: (CONF["canal_id"], [v])):
+            return principal.mirar(CONF, self.ruta, lambda *_: None)
+
+    def _publicar(self, hecho, avisos=(), ok=True, oculto=False, **info):
+        """publicar() con lo que «hizo» YouTube simulado."""
+        sal = os.path.join(self.trabajo, "salida", "_oculto" if oculto else self.VID)
+        os.makedirs(sal, exist_ok=True)
+        with open(os.path.join(sal, "publicar.json"), "w", encoding="utf-8") as f:
+            json.dump(dict({"id": self.VID, "titulo": "Truco de PS5", "idiomas": list(CONF["idiomas"]), "completos": [],
+                            "doblados": [], "oculto": oculto, "solo_titulos": False}, **info), f)
+        with mock.patch.object(youtube_edicion, "publicar",
+                               lambda *a, **k: (dict(youtube_edicion.vacio(), **hecho), list(avisos))), \
+                mock.patch.object(entregar, "mandar", lambda t, **k: self.textos.append(t) or ok), \
+                mock.patch.object(entregar, "mandar_archivo", lambda *a, **k: ok):
+            return principal.publicar(CONF, self.ruta, self.VID, self.trabajo, registro=lambda *_: None, oculto=oculto,
+                                      solo_titulos_cli=bool(info.get("solo_titulos")))
+
+    # --- programados con solo_titulos -------------------------------------------------------------------------
+    def test_programado_con_solo_titulos_se_completa_al_publicarse(self):
+        self._estado()
+        self.assertTrue(self._publicar({"titulos": ["en", "fr"]}, oculto=True, solo_titulos=True))
+        t, h = principal.huella_id(self.VID, solo_titulos=True), principal.huella_id(self.VID)
+        self.assertEqual((t[:2], h[:2], t[2:]), ("t:", "h:", h[2:]))
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [t])
+        # Mientras siga programado, la ronda ni lo apunta
+        self.assertEqual(self._mirar(video(id=self.VID, privacidad="private")), "")
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [t])
+        # Público: la ronda lo elige para hacerlo entero (y no por la vía de «solo títulos»)
+        self.assertEqual(self._mirar(video(id=self.VID)), self.VID)
+        e = principal.cargar(self.ruta)
+        self.assertEqual(e["vistos"], [self.VID])
+        x = e["videos"][self.VID]
+        self.assertEqual((x["estado"], x["titulos_hechos"]), ("pendiente", True))
+        self.assertNotIn("pendientes_titulos", x)
+        # Y lo procesa entero sin volver a revisar los títulos que ya tiene (solo hace los que faltan)
+        locs = {CONF["idiomas"][c]["yt"]: {"title": "T " + c, "description": "D"} for c in ("en", "fr")}
+        nuevos, audio, dobles = [], [], []
+        segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
+
+        def doblar_falso(frases, textos, voz, wav, carpeta, conf_audio, salida, registro=print):
+            dobles.append(os.path.basename(salida))
+            open(salida, "wb").write(b"m4a")
+            return salida, []
+        self._procesar(segs, locs, nuevos, audio, doblar_falso)
+        self.assertEqual(audio, [self.VID])
+        self.assertEqual(nuevos, [[c for c in CONF["idiomas"] if c not in ("en", "fr")]])
+        self.assertEqual(sorted(dobles), ["audio_fr.m4a", "audio_hi.m4a", "audio_zh-CN.m4a"])
+        sal = os.path.join(self.trabajo, "salida", self.VID)
+        self.assertTrue(os.path.exists(os.path.join(sal, "subtitulos_es.srt")))
+        self.assertEqual(self.capitulos, 1)
+        todos = list(CONF["idiomas"])
+        self.assertTrue(self._publicar({"titulos": todos, "espanol": ["es"]}))
+        x = self._x()
+        self.assertEqual(x["estado"], "hecho")
+        self.assertNotIn("titulos_hechos", x)
+        self.assertEqual(self._mirar(video(id=self.VID)), "")    # visto y hecho: no se repite
+
+    def _procesar(self, segs, locs, nuevos, audio, doblar_falso, **k):
+        from idiomas import capitulos
+        self.capitulos = 0
+
+        def caps(*a, **k2):
+            self.capitulos += 1
+            return ""
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, i: [video(id=self.VID)]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k2: {"_textos": locs}), \
+                mock.patch.object(traducir, "problema", lambda *a: ""), \
+                mock.patch.object(traducir, "revisar", lambda *a, **k2: self.fail("no debía revisar los ya puestos")), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: nuevos.append(idi) or {
+                    i: {"titulo": "T", "descripcion": "D"} for i in idi}), \
+                mock.patch.object(traducir, "corregir_espanol", lambda c, f, r, resumen: resumen.update(ok=1) or f), \
+                mock.patch.object(traducir, "frases", lambda c, f, i, r: ["x"] * len(f)), \
+                mock.patch.object(fuente, "bajar_audio", lambda i, c: audio.append(i) or "a.m4a"), \
+                mock.patch.object(fuente, "a_wav", lambda *a: "o.wav"), \
+                mock.patch.object(fuente, "transcribir", lambda *a, **k2: segs), \
+                mock.patch.object(doblar, "doblar", doblar_falso), \
+                mock.patch.object(capitulos, "generar_capitulos", caps), \
+                mock.patch.dict(os.environ, {"YT_PROXY": "http://proxy:8888"}):
+            self.assertTrue(principal.procesar(CONF, self.ruta, self.VID, self.trabajo, registro=lambda *_: None, **k))
+
+    def test_huellas_de_entero_y_de_solo_titulos_no_se_pisan(self):
+        t, h = principal.huella_id(self.VID, solo_titulos=True), principal.huella_id(self.VID)
+        # Primero los títulos y luego entero en Oculto: queda h:
+        self._estado([t])
+        self._publicar({"espanol": ["es"], "titulos": ["en"]}, oculto=True)
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [h])
+        # Y al revés, pedir después solo títulos no lo rebaja a t: (ni promete un resto que ya está hecho)
+        self.textos.clear()
+        self._publicar({"corregidos": ["en"]}, oculto=True, solo_titulos=True)
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [h])
+        self.assertNotIn("la ronda hará sola el resto", self.textos[0])
+        self.assertEqual(self._mirar(video(id=self.VID)), "")
+        # Repetir solo_titulos cuando ya estaban todos puestos también cuenta
+        self._estado()
+        self._publicar({"ya_estaban": list(CONF["idiomas"])}, oculto=True, solo_titulos=True)
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [t])
+
+    # --- cuota diaria de YouTube ------------------------------------------------------------------------------
+    def test_vuelta_de_la_cuota_a_las_9_05_de_espana(self):
+        for antes, espera in (("2026-12-24T07:30:00Z", "2026-12-24T08:05:00Z"),    # invierno: 9:05 = 8:05 UTC
+                              ("2026-12-24T08:05:00Z", "2026-12-25T08:05:00Z"),
+                              ("2026-12-24T22:00:00Z", "2026-12-25T08:05:00Z"),
+                              ("2026-07-10T12:00:00Z", "2026-07-11T07:05:00Z"),    # verano: 7:05 UTC
+                              ("2026-03-28T12:00:00Z", "2026-03-29T07:05:00Z"),    # la noche del cambio de hora
+                              ("2026-10-24T12:00:00Z", "2026-10-25T08:05:00Z")):
+            self.assertEqual(principal.iso(principal.vuelta_cuota(principal.fecha(antes))), espera, antes)
+
+    def test_cuota_en_publico_reintenta_sin_gastar_intento(self):
+        momento = principal.fecha("2026-12-24T20:00:00Z")
+        prep = {"estado": "preparado", "titulo": "T", "publicado": "2026-12-20T10:00:00Z", "intentos": 4,
+                "doblados": ["fr", "hi"]}
+        todos = list(CONF["idiomas"])
+        with mock.patch.object(principal, "ahora", lambda: momento):
+            # Solo faltan títulos: la ronda los pide sin bajar nada (aunque fuera el último intento)
+            self._estado([self.VID], {self.VID: dict(prep)})
+            self._publicar({}, [youtube_edicion.CUOTA], solo_titulos=True)
+            x = self._x()
+            self.assertEqual((x["estado"], x["intentos"], x["reintentar_en"], x["pendientes_titulos"]),
+                             ("esperando", 3, "2026-12-25T08:05:00Z", todos))
+            self.assertNotIn("pendientes_cuota", x)
+            self.assertIn("a partir de las 9:05", self.textos[-1])
+            # Con subtítulos sin subir: solo esos idiomas, y se apunta que el audio ya llegó a Telegram
+            self._estado([self.VID], {self.VID: dict(prep)})
+            self._publicar({"espanol": ["es"], "titulos": todos, "subtitulos": ["fr"]}, [youtube_edicion.CUOTA],
+                           completos=["fr", "hi", "ru"], doblados=["fr", "hi"], espanol=True)
+            x = self._x()
+            self.assertEqual((x["estado"], x["intentos"], x["reintentar_en"]), ("esperando", 3, "2026-12-25T08:05:00Z"))
+            self.assertEqual((x["pendientes_cuota"], x["audio_entregado"]), (["hi", "ru"], True))
+            self.assertNotIn("pendientes_titulos", x)
+            e = principal.cargar(self.ruta)
+            self.assertEqual(principal.siguiente(e, CONF, principal.fecha("2026-12-25T08:04:00Z")), "")
+            self.assertEqual(principal.siguiente(e, CONF, principal.fecha("2026-12-25T08:05:20Z")), self.VID)
+            # Si Telegram falló, el audio no está entregado: habrá que volver a doblar
+            self._estado([self.VID], {self.VID: dict(prep)})
+            self._publicar({"titulos": todos}, [youtube_edicion.CUOTA], ok=False, completos=["hi"])
+            self.assertNotIn("audio_entregado", self._x())
+            # Un fallo que no es de cuota se cuenta como siempre
+            self._estado([self.VID], {self.VID: dict(prep, intentos=1)})
+            self._publicar({"titulos": ["en"]}, ["otra cosa"])
+            x = self._x()
+            self.assertEqual((x["intentos"], x["reintentar_en"]), (1, "2026-12-24T21:00:00Z"))
+
+    def test_reintento_tras_la_cuota_no_repite_audio_ni_capitulos(self):
+        self._estado([self.VID], {self.VID: {
+            "estado": "esperando", "titulo": "T", "publicado": "x", "intentos": 0, "doblados": ["fr", "hi"],
+            "pendientes_cuota": ["hi", "ru"], "audio_entregado": True, "en_youtube": {"titulos": ["hi", "ru"]}}})
+        segs = [(k * 2.0, k * 2.0 + 1.5, f"Frase número {k} del vídeo con bastantes palabras.") for k in range(8)]
+        locs = {CONF["idiomas"][c]["yt"]: {"title": "T", "description": "D"} for c in ("hi", "ru")}
+        audio, dobles = [], []
+        self._procesar(segs, locs, [], audio, lambda *a, **k: dobles.append(1) or ("", []))
+        self.assertEqual((audio, self.capitulos, dobles), ([self.VID], 0, []))
+        with open(os.path.join(self.trabajo, "salida", self.VID, "publicar.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        self.assertEqual((info["idiomas"], info["completos"], info["doblados"]), (["hi", "ru"], ["hi", "ru"], []))
+        self._publicar({"espanol_ya_estaba": ["es"], "ya_estaban": ["hi", "ru"], "subtitulos": ["hi", "ru"]},
+                       idiomas=["hi", "ru"], completos=["hi", "ru"], espanol=True)
+        x = self._x()
+        self.assertEqual((x["estado"], x["doblados"]), ("hecho", ["fr", "hi"]))
+        for k in ("pendientes_cuota", "audio_entregado", "reintentar_en", "error"):
+            self.assertNotIn(k, x)
+
+    def test_cuota_en_oculto_o_programado_no_deja_huella_si_no_publico(self):
+        t = principal.huella_id(self.VID, solo_titulos=True)
+        for solo in (True, False):
+            self._estado()
+            self.assertTrue(self._publicar({}, [youtube_edicion.CUOTA], oculto=True, solo_titulos=solo))   # (Telegram sí)
+            self.assertEqual(principal.cargar(self.ruta)["vistos"], [])
+            self.assertEqual(principal.cargar(self.ruta)["videos"], {})
+            self.assertIn("Pídelo otra vez a partir de las 9:05", self.textos[-1])
+            self.assertEqual(self._mirar(video(id=self.VID)), self.VID)      # al publicarse, se hace
+        # Entero pero cortado a medias por la cuota: no cuenta como hecho entero
+        self._estado()
+        self._publicar({"espanol": ["es"]}, [youtube_edicion.CUOTA], oculto=True, completos=["fr"])
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [t])
+        # Subido aunque Telegram fallara: sí deja huella
+        self._estado()
+        self._publicar({"titulos": ["en"]}, ok=False, oculto=True, solo_titulos=True)
+        self.assertEqual(principal.cargar(self.ruta)["vistos"], [t])
+
+    def test_cuota_agotada_ya_al_empezar_se_reconoce(self):
+        from idiomas import youtube_edicion as ye
+        sin = resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}})
+        self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+        self.rutas["/videos?"] = sin
+        _, avisos = ye.publicar(CONF, self.VID, self.d, ["fr"], lambda *_: None)
+        self.assertEqual(avisos, [ye.CUOTA])
+        self.rutas["/videos?"] = resp(200, {"items": [{"id": self.VID, "snippet": {"channelId": CONF["canal_id"]},
+                                                       "status": {"privacyStatus": "public"}}]})
+        self.rutas["/captions?"] = sin
+        _, avisos = ye.publicar(CONF, self.VID, self.d, ["fr"], lambda *_: None)
+        self.assertEqual(avisos, [ye.CUOTA])
+        # Al leer antes de preparar: tampoco gasta un intento
+        self.rutas["/videos?"] = sin
+        with self.assertRaises(youtube.FalloYouTube) as c:
+            youtube.localizaciones("t", self.VID, CONF)
+        self._estado([self.VID], {self.VID: {"estado": "procesando", "intentos": 4}})
+        momento = principal.fecha("2026-12-24T20:00:00Z")
+        with mock.patch.object(principal, "ahora", lambda: momento):
+            principal._fallo(self.VID, self.ruta, str(c.exception), CONF, lambda *_: None)
+        x = self._x()
+        self.assertEqual((x["estado"], x["intentos"], x["reintentar_en"]), ("esperando", 3, "2026-12-25T08:05:00Z"))
+
+    # --- subtítulos, nunca en un privado ----------------------------------------------------------------------
+    def test_pedir_rechaza_subtitulos_en_un_privado(self):
+        from idiomas import youtube_edicion as ye
+        url = f"{ye.SUBIR}/captions?part=snippet&uploadType=multipart"
+        self.rutas["upload/youtube"] = resp(200, {"id": "c"})
+        for priv in ("private", None, "", "otra"):               # (sin saber la privacidad, tampoco)
+            with self.assertRaises(ye.FalloEdicion):
+                ye._pedir("t", "POST", url, self.VID, datos=b"x", privacidad=priv)
+        srt = os.path.join(self.d, "s.srt")
+        open(srt, "w").write("1\n00:00:00,000 --> 00:00:01,000\nx\n")
+        with self.assertRaises(ye.FalloEdicion):
+            ye.publicar_subtitulo("t", self.VID, "fr", srt, [], privacidad="private")
+        self.assertFalse(self.pedidos)                           # ni llegó a salir
+        for priv in ("public", "unlisted"):
+            self.assertTrue(ye._pedir("t", "POST", url, self.VID, datos=b"x", privacidad=priv).ok)
+
+    # --- mensaje e idiomas ------------------------------------------------------------------------------------
+    def test_mensaje_de_solo_titulos_en_un_programado(self):
+        self._estado()
+        self._publicar({"titulos": ["en"]}, oculto=True, solo_titulos=True)
+        self.assertNotIn("Vídeo en Oculto", self.textos[0])
+        self.assertNotIn("pasarlo a Programado", self.textos[0])
+        self.assertIn("Cuando se publique, la ronda hará sola el resto", self.textos[0])
+        self._publicar({"titulos": ["en"], "espanol": ["es"]}, oculto=True)
+        self.assertIn("pasarlo a Programado", self.textos[1])
+
+    def test_idiomas_sin_distinguir_mayusculas(self):
+        pedidos = []
+        with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                mock.patch.object(youtube, "videos", lambda a, i: [video(id=self.VID)]), \
+                mock.patch.object(youtube, "localizaciones", lambda *a, **k: {"_textos": {}}), \
+                mock.patch.object(traducir, "metadatos", lambda c, t, de, idi, r, m=None: pedidos.append(idi) or {
+                    k: {"titulo": "T", "descripcion": "D"} for k in idi}), \
+                mock.patch.object(entregar, "mandar", lambda t, **k: self.textos.append(t) or True):
+            self._estado()
+            self.assertTrue(principal.procesar(CONF, self.ruta, self.VID, self.trabajo, ["pt-br", "zh-cn", "FR", "pt-BR"],
+                                               a_mano=True, forzar_solo_titulos=True, registro=lambda *_: None))
+            self.assertEqual(pedidos, [["pt-BR", "zh-CN", "fr"]])
+            self.assertEqual(self.textos, [])
+            self.assertFalse(principal.procesar(CONF, self.ruta, self.VID, self.trabajo, ["pt-br", "xx"], a_mano=True,
+                                                forzar_solo_titulos=True, registro=lambda *_: None))
+        self.assertIn("No conozco estos idiomas: xx.", self.textos[0])
+
+    # --- programas externos y workflow ------------------------------------------------------------------------
+    def test_los_programas_externos_no_ven_las_claves(self):
+        import ast
+        secretos = {k: "SECRETO" for k in (
+            "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN_PRINCIPAL", "YT_REFRESH_TOKEN_IDIOMAS", "GH_TOKEN",
+            "GEMINI_API_KEY", "GROQ_API_KEY", "TELEGRAM_ORDENES_TOKEN", "TELEGRAM_CHAT_ID", "GITHUB_TOKEN")}
+        entornos = []
+
+        class P:
+            returncode, stdout, stderr = 0, "1.0", ""
+
+        def correr(c, **k):
+            entornos.append(k.get("env"))
+            open(c[-1], "wb").close() if c[0] == "ffmpeg" and "%" not in c[-1] else None
+            return P()
+        with mock.patch.dict(os.environ, dict(secretos, YT_PROXY="http://p:1", YT_POT_URL="")), \
+                mock.patch.object(fuente.shutil, "which", lambda x: "/usr/bin/" + x), \
+                mock.patch.object(subprocess, "run", correr):
+            fuente._ytdlp(["x"])
+            fuente.a_wav("a.m4a", os.path.join(self.d, "o.wav"))
+            fuente._duracion("a.m4a")
+            with self.assertRaises(fuente.FalloFuente):
+                fuente.transcribir("a.m4a", self.d)
+            doblar.decodificar(os.path.join(self.d, "v.mp3"), 24000)
+        self.assertEqual(len(entornos), 5)
+        for env in entornos:
+            self.assertIsNotNone(env)
+            self.assertIn("PATH", env)
+            self.assertNotIn("SECRETO", env.values())
+        # Y ninguna llamada nueva sin su env= en los módulos que lanzan programas de fuera
+        for modulo in ("fuente.py", "doblar.py"):
+            for n in ast.walk(ast.parse(_leer_repo("idiomas", modulo))):
+                if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("subprocess."):
+                    self.assertIn("red.entorno_minimo()", [ast.unparse(k.value) for k in n.keywords if k.arg == "env"],
+                                  f"{modulo}:{n.lineno}")
+
+    def test_workflow_cola_credenciales_y_tiempos(self):
+        import yaml
+        wf = yaml.safe_load(_leer_repo(".github", "workflows", "idiomas.yml"))
+        ronda = wf["jobs"]["ronda"]
+        self.assertEqual(ronda["concurrency"]["queue"], "max")
+        self.assertIs(ronda["concurrency"]["cancel-in-progress"], False)   # (con «max» no puede ser true)
+        salidas = 0
+        for job in wf["jobs"].values():
+            for p in job["steps"]:
+                if str(p.get("uses", "")).startswith("actions/checkout@"):
+                    salidas += 1
+                    self.assertIs(p["with"]["persist-credentials"], False)
+                if "estado.sh" in str(p.get("run", "")):         # (se identifica solo: necesita el token)
+                    self.assertEqual(p["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(salidas, 3)
+        # Los pasos caben en el trabajo con margen, y un trabajo vivo nunca se da por muerto
+        pasos = sum(p.get("timeout-minutes", 0) for p in ronda["steps"])
+        self.assertGreaterEqual(ronda["timeout-minutes"], pasos + 20)
+        self.assertGreater(principal.MUERTO_MIN, ronda["timeout-minutes"])
 
 
 if __name__ == "__main__":

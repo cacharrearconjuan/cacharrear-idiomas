@@ -56,6 +56,20 @@ def _video(v):
             "publicado": sn.get("publishedAt", ""), "publish_at": st.get("publishAt", "")}
 
 
+def motivo_http(r):
+    """Por qué falló una petición a la API: el «reason» de YouTube («quotaExceeded»…) o, si no lo da, el código."""
+    try:
+        motivo = ((r.json().get("error") or {}).get("errors") or [{}])[0].get("reason") or ""
+    except (ValueError, AttributeError, IndexError, TypeError):
+        motivo = ""
+    return motivo or r.error or r.status
+
+
+def sin_cuota(error):
+    """¿Falló porque se agotó la cuota diaria de la API de YouTube?"""
+    return "quotaExceeded" in str(error) or "dailyLimitExceeded" in str(error)
+
+
 def videos(acceso, ids):
     """Datos de esos vídeos (1 unidad de cuota por cada 50)."""
     out = []
@@ -63,7 +77,7 @@ def videos(acceso, ids):
         r = red.pedir(f"{API}/videos?part=snippet,status,contentDetails,liveStreamingDetails&id={','.join(ids[k:k + 50])}",
                       cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
         if not r.ok:
-            raise FalloYouTube(f"no se pudieron leer los vídeos ({r.error or r.status})")
+            raise FalloYouTube(f"no se pudieron leer los vídeos ({motivo_http(r)})")
         out += [_video(v) for v in r.json().get("items") or []]
     return out
 
@@ -75,7 +89,7 @@ def localizaciones(acceso, yt_id, conf, permitir_oculto=False, permitir_privado=
     r = red.pedir(f"{API}/videos?part=snippet,status,localizations&id={yt_id}",
                   cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
     if not r.ok:
-        raise FalloYouTube(f"no se pudo leer el vídeo ({r.error or r.status})")
+        raise FalloYouTube(f"no se pudo leer el vídeo ({motivo_http(r)})")
     items = r.json().get("items") or []
     if not items:
         return None
@@ -100,12 +114,12 @@ def subidas(acceso, n=15):
     cab = {"Authorization": "Bearer " + acceso}
     r = red.pedir(f"{API}/channels?part=id,contentDetails&mine=true", cabeceras=cab, timeout=30)
     if not r.ok or not (r.json().get("items")):
-        raise FalloYouTube(f"no se pudo leer el canal ({r.error or r.status})")
+        raise FalloYouTube(f"no se pudo leer el canal ({motivo_http(r)})")
     item = r.json()["items"][0]
     lista = item["contentDetails"]["relatedPlaylists"]["uploads"]
     r = red.pedir(f"{API}/playlistItems?part=snippet&maxResults={n}&playlistId={lista}", cabeceras=cab, timeout=30)
     if not r.ok:
-        raise FalloYouTube(f"no se pudieron leer las subidas ({r.error or r.status})")
+        raise FalloYouTube(f"no se pudieron leer las subidas ({motivo_http(r)})")
     ids = [((it.get("snippet") or {}).get("resourceId") or {}).get("videoId") for it in r.json().get("items") or []]
     return item["id"], videos(acceso, [i for i in ids if i])
 

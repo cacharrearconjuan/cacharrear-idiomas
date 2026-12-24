@@ -7,6 +7,7 @@ no hubo respuesta). En las pruebas se sustituye `FALSO` por una función
 import gzip
 import io
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -126,6 +127,17 @@ def pedir(url, timeout=30, cabeceras=None, datos=None, metodo=None, form=None,
         return Resp(0, b"", url, f"URLError: {type(e.reason).__name__}")
     except Exception as e:  # tiempo agotado leyendo, conexión cortada, URL mal formada...
         return Resp(0, b"", url, f"{type(e).__name__}")
+
+
+# Lo único del entorno que ven yt-dlp, ffmpeg y ffprobe (nunca las claves de YouTube, Telegram, Gemini ni Groq). El
+# proxy y los PO tokens van como argumentos, no por aquí; LD_LIBRARY_PATH y pythonLocation los pone setup-python
+ENTORNO = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "TZ", "LD_LIBRARY_PATH",
+           "pythonLocation", "VIRTUAL_ENV", "SSL_CERT_FILE", "SSL_CERT_DIR", "XDG_CACHE_HOME", "SYSTEMROOT")
+
+
+def entorno_minimo():
+    """El `env=` de los programas externos: solo lo de ENTORNO."""
+    return {k: os.environ[k] for k in ENTORNO if k in os.environ}
 
 
 def sin_urls(texto):
