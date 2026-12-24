@@ -31,9 +31,9 @@ jobs:
   ronda:
     if: github.event_name == 'schedule' || inputs.modo == 'mirar' || inputs.modo == 'procesar'
     runs-on: ubuntu-latest
-    # Más que la suma de los topes de los pasos (194) y lo que tardan los que no lo tienen; y menos que
+    # Más que la suma de los topes de los pasos (184) y lo que tardan los que no lo tienen; y menos que
     # principal.MUERTO_MIN, que da por muerto un trabajo que no terminó
-    timeout-minutes: 220
+    timeout-minutes: 210
     # Dos colas: las rondas (schedule y el «mirar» de cron-job.org, que también llega como workflow_dispatch) en
     # una, sin pisarse, y los pedidos a mano («procesar») en otra: una ronda nunca cancela un pedido que espera.
     # Al guardar, el estado se mezcla. queue: max = los pedidos seguidos esperan todos su turno (sin eso, solo espera
@@ -44,10 +44,14 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write                     # solo para guardar la rama «estado»
+    outputs:                              # (públicos: un id público o «_oculto», nunca otra cosa)
+      video: ${{ steps.toca.outputs.video }}
+      oculto: ${{ steps.toca.outputs.oculto }}
+      paquete: ${{ steps.procesar.outputs.paquete }}
     env:
       PYTHONUNBUFFERED: "1"
-    # Los secretos, solo en los pasos que los usan (toca, procesar y publicar; la clave de edición, solo en publicar):
-    # ni la acción de Tailscale ni la de subir el artefacto los ven
+    # Los secretos, solo en los pasos que los usan (toca y procesar): ni la acción de Tailscale ni la de subir el
+    # artefacto los ven. La clave de edición no está en este trabajo, solo en «publicar»
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
@@ -56,16 +60,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash herramientas/estado.sh traer
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Librerías de Python
-        timeout-minutes: 10
-        run: python -m pip install -q -r requirements.txt
-      # Lo escrito a mano (vídeo, idiomas) lo lee Python del evento, no del env: Actions enseña el
-      # env de cada paso en el registro público. A los pasos siguientes solo llega un id público y del canal, o
-      # «_oculto» si es un vídeo en Oculto pedido a mano (modo discreto: cada paso relee el id y lo enmascara)
+      # Antes de instalar nada y con el Python del sistema (le basta la biblioteca estándar): así lo que decide este
+      # paso, que es lo que recibe «publicar», no lo puede tocar ninguna librería, y las rondas sin vídeo acaban antes.
+      # Lo escrito a mano (vídeo, idiomas) lo lee Python del evento, no del env: Actions enseña el env de cada paso en
+      # el registro público. A los pasos siguientes solo llega un id público y del canal, o «_oculto» si es un vídeo en
+      # Oculto pedido a mano (modo discreto: cada paso relee el id y lo enmascara)
       - name: Qué vídeo toca
         id: toca
         env:
@@ -74,7 +73,19 @@ jobs:
           YT_REFRESH_TOKEN_PRINCIPAL: ${{ secrets.YT_REFRESH_TOKEN_PRINCIPAL }}
           TELEGRAM_ORDENES_TOKEN: ${{ secrets.TELEGRAM_ORDENES_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m idiomas toca --estado _estado/estado.json
+        run: |
+          python3 -B -I -S -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
+            toca --estado _estado/estado.json
+      # (con «cache: pip» y nada instalado, setup-python falla al acabar: solo si hay vídeo)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        if: steps.toca.outputs.video != ''
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Librerías de Python
+        if: steps.toca.outputs.video != ''
+        timeout-minutes: 10
+        run: python -m pip install -q -r requirements.txt
       # Primero el proxy (es lo que más falla: si no está, procesar sale sin gastar un intento del vídeo y no se
       # pierden 5 min instalando)
       - name: Proxy solo-YouTube de casa (Tailscale)
@@ -114,6 +125,7 @@ jobs:
         timeout-minutes: 20
         run: bash herramientas/instalar.sh
       - name: Español, títulos, subtítulos y doblaje
+        id: procesar
         if: steps.toca.outputs.video != ''
         timeout-minutes: 140
         env:
@@ -132,19 +144,72 @@ jobs:
           extra=""
           if [ "$A_MANO" = "1" ]; then extra="--a-mano"; fi
           if [ "$SOLO_TITULOS" = "1" ]; then extra="$extra --solo-titulos"; fi
-          python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo $extra
-      # El único paso con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
-      # subtítulos, y manda a Telegram solo lo que no tiene API (el audio doblado). Ni Gemini, ni Groq, ni yt-dlp,
-      # ni Tailscale ven esta clave; y si procesar no dejó paquete, ni arranca. Antes de usarla: el código de este
-      # paso es el del repo, sin tocar (si algo de los pasos anteriores lo hubiera cambiado, no se publica), y
-      # Python en modo aislado (-I: sin PYTHONPATH ni nada del entorno que hayan podido dejar los pasos anteriores;
-      # -B y sin __pycache__: nada compilado que hayan dejado ellos; -S: sin site-packages ni sus .pth, solo la
-      # biblioteca estándar)
+          python -m idiomas procesar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin $extra
+      # Lo preparado pasa al trabajo «publicar» cifrado (los artefactos de un repo público los puede bajar cualquiera:
+      # idiomas/paquete.py). También el de un vídeo oculto: va igual, sin id ni título, y dura 1 día
+      - name: Pasar el paquete, cifrado, a «publicar»
+        if: steps.procesar.outputs.paquete == '1'
+        timeout-minutes: 10
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: paquete-cifrado
+          path: trabajo/paquete.bin
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+      - name: Guardar el estado
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash herramientas/estado.sh guardar
+      - name: Salir de la tailnet
+        if: always() && steps.tsproxy.outcome == 'success'
+        run: sudo tailscale logout || true
+
+  # El único trabajo con la clave que puede EDITAR en YouTube (youtube.force-ssl): sube títulos, descripciones y
+  # subtítulos, y manda a Telegram solo lo que no tiene API (el audio doblado). En una máquina aparte y limpia, donde
+  # no se instala nada: ni pip (ni su caché, que la otra podría haber tocado), ni yt-dlp, ni edge-tts, ni ffmpeg, ni
+  # Tailscale. De la otra solo recibe el paquete cifrado, que se comprueba al abrirlo. Python, en modo aislado (-I: sin
+  # PYTHONPATH; -B y sin __pycache__: nada compilado de antes; -S: sin site-packages, solo la biblioteca estándar)
+  publicar:
+    needs: ronda
+    # (si hay paquete, se publica aunque luego fallara guardar el estado: el pedido ya está hecho)
+    if: ${{ !cancelled() && needs.ronda.outputs.paquete == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # De uno en uno: dos a la vez sobre el mismo vídeo se pisarían los títulos
+    concurrency:
+      group: idiomas-publicar
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: write                     # solo para guardar la rama «estado»
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Traer el estado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash herramientas/estado.sh traer
+      # (si no llega, sigue: el paso siguiente lo dice por Telegram)
+      - name: Traer el paquete cifrado
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: paquete-cifrado
+          path: trabajo
       - name: Publicar en YouTube y avisar
-        if: steps.toca.outputs.video != '' && hashFiles('trabajo/salida/*/publicar.json') != ''
         timeout-minutes: 20
         env:
-          VIDEO: ${{ steps.toca.outputs.video }}
+          VIDEO: ${{ needs.ronda.outputs.video }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN_IDIOMAS: ${{ secrets.YT_REFRESH_TOKEN_IDIOMAS }}
@@ -155,26 +220,24 @@ jobs:
           rm -rf idiomas/__pycache__ herramientas/__pycache__
           raros=$(git status --porcelain --ignored | grep -vE '^!! (_estado|trabajo)/$' || true)
           if [ -n "$raros" ]; then
-            echo "::error::El repo cambió durante el trabajo: no publico nada"; echo "$raros" | cut -c1-120; exit 1
+            echo "::error::El repo no está limpio: no publico nada"; echo "$raros" | cut -c1-120; exit 1
           fi
           python -B -I -S -c 'import sys; sys.path.insert(0, "."); sys.argv = ["idiomas"] + sys.argv[1:]; from idiomas.__main__ import main; main()' \
-            publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo
-      # (De un vídeo oculto, nunca: el artefacto es público)
+            publicar --video="$VIDEO" --estado _estado/estado.json --trabajo trabajo --paquete trabajo/paquete.bin
+      # (De un vídeo oculto, nunca: este artefacto va sin cifrar)
       - name: El paquete, también en GitHub (7 días; solo vídeos públicos)
-        if: always() && steps.toca.outputs.video != '' && steps.toca.outputs.oculto != '1' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
+        if: always() && needs.ronda.outputs.oculto != '1' && hashFiles('trabajo/salida/*/LEEME_SUBIR.txt') != ''
+        timeout-minutes: 10
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
-          name: idiomas-${{ steps.toca.outputs.video }}
-          path: trabajo/salida/${{ steps.toca.outputs.video }}/
+          name: idiomas-${{ needs.ronda.outputs.video }}
+          path: trabajo/salida/${{ needs.ronda.outputs.video }}/
           retention-days: 7
       - name: Guardar el estado
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash herramientas/estado.sh guardar
-      - name: Salir de la tailnet
-        if: always() && steps.tsproxy.outcome == 'success'
-        run: sudo tailscale logout || true
 
   diagnostico:
     if: github.event_name == 'workflow_dispatch' && inputs.modo == 'diagnostico'
