@@ -2788,5 +2788,222 @@ class TestCapitulos(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class TestProgramadosSoloTitulos(ConRed):
+    """Soporte discreto para vídeos privados/programados y estrenos upcoming solo con solo_titulos=True."""
+
+    def test_video_conserva_publish_at(self):
+        v = youtube._video({
+            "id": "privado0001",
+            "snippet": {"title": "Título", "description": "", "channelId": CONF["canal_id"],
+                        "liveBroadcastContent": "upcoming", "publishedAt": "2026-12-24T10:00:00Z"},
+            "status": {"privacyStatus": "private", "publishAt": "2026-12-30T18:00:00Z"},
+            "contentDetails": {"duration": "PT10M"},
+        })
+        self.assertEqual(v["publish_at"], "2026-12-30T18:00:00Z")
+        self.assertEqual(v["emision"], "upcoming")
+
+    def test_rechazos_por_defecto_y_sin_solo_titulos(self):
+        from idiomas import youtube_edicion as ye
+        pr = video(id="privado0001", privacidad="private", emision="none", titulo="Vídeo Programado")
+        up = video(id="estreno0001", privacidad="private", emision="upcoming", titulo="Estreno Programado")
+        live = video(id="directo0001", privacidad="private", emision="live", titulo="Directo Activo")
+        otro = video(id="otrocan0001", privacidad="private", canal="UCotro", titulo="Ajeno")
+
+        # (a) y (b): rechazados por defecto y con a_mano=True sin solo_titulos
+        self.assertEqual(youtube.motivo_no_vale(pr, CONF), "no es público")
+        msg = youtube.motivo_no_vale(pr, CONF, a_mano=True, permitir_oculto=True)
+        self.assertIn("ponlo en Oculto", msg)
+        self.assertIn("solo_titulos", msg)
+        up_pub = video(id="estreno0002", privacidad="public", emision="upcoming", titulo="Estreno Público")
+        self.assertIn("estreno", youtube.motivo_no_vale(up_pub, CONF, a_mano=True, permitir_oculto=True))
+        self.assertIn("solo_titulos", youtube.motivo_no_vale(up, CONF, a_mano=True, permitir_oculto=True))
+
+        # (c): permitidos únicamente con a_mano=True y solo_titulos=True
+        self.assertEqual(youtube.motivo_no_vale(pr, CONF, a_mano=True, solo_titulos=True), "")
+        self.assertEqual(youtube.motivo_no_vale(up, CONF, a_mano=True, solo_titulos=True), "")
+        self.assertEqual(youtube.motivo_no_vale(up, CONF, a_mano=False, solo_titulos=True), "no es público")
+        self.assertIn("estreno", youtube.motivo_no_vale(live, CONF, a_mano=True, solo_titulos=True))
+        self.assertIn("Cacharrear", youtube.motivo_no_vale(otro, CONF, a_mano=True, solo_titulos=True))
+
+        # mirar() ignora private y upcoming
+        d = tempfile.mkdtemp()
+        try:
+            ruta = os.path.join(d, "estado.json")
+            principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {}}, ruta)
+            with mock.patch.object(youtube, "token_acceso", lambda: "t"), \
+                    mock.patch.object(youtube, "subidas", lambda a, n: (CONF["canal_id"], [pr, up])):
+                self.assertEqual(principal.mirar(CONF, ruta, lambda *_: None), "")
+            self.assertEqual(principal.cargar(ruta)["videos"], {})
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+        # localizaciones() y youtube_edicion.leer() rechazan private por defecto y con permitir_oculto=True
+        self.rutas["/videos?"] = resp(200, {"items": [{
+            "id": "privado0001", "snippet": {"channelId": CONF["canal_id"]},
+            "status": {"privacyStatus": "private"}, "localizations": {}}]})
+        self.assertIsNone(youtube.localizaciones("t", "privado0001", CONF))
+        self.assertIsNone(youtube.localizaciones("t", "privado0001", CONF, permitir_oculto=True))
+        self.assertIsNotNone(youtube.localizaciones("t", "privado0001", CONF, permitir_privado=True))
+        with self.assertRaises(ye.FalloEdicion):
+            ye.leer("t", "privado0001", CONF)
+        with self.assertRaises(ye.FalloEdicion):
+            ye.leer("t", "privado0001", CONF, permitir_oculto=True)
+        ye.leer("t", "privado0001", CONF, permitir_oculto=True, permitir_privado=True)
+
+    def test_toca_procesar_y_publicar_privado_en_modo_discreto(self):
+        from idiomas import __main__ as cli
+        import io
+        from contextlib import redirect_stdout
+        d = tempfile.mkdtemp()
+        try:
+            vid, titulo = "privado0002", "Título Privado Muy Secreto"
+            evento, salida_gh = os.path.join(d, "ev.json"), os.path.join(d, "out")
+            ruta = os.path.join(d, "estado.json")
+            trabajo = os.path.join(d, "trabajo")
+            principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {}}, ruta)
+            locs = {}
+            item = {"id": vid, "snippet": {"title": titulo, "description": "https://x.y/z",
+                                            "channelId": CONF["canal_id"], "liveBroadcastContent": "upcoming",
+                                            "publishedAt": "2026-12-24T10:00:00Z", "defaultLanguage": "es-ES"},
+                    "status": {"privacyStatus": "private", "publishAt": "2026-12-30T18:00:00Z"},
+                    "contentDetails": {"duration": "PT10M"}, "localizations": locs}
+            self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+            puts, caps = [], []
+
+            def videos_(url, cab, datos, metodo):
+                if metodo == "PUT":
+                    puts.append(json.loads(datos))
+                    locs.update(json.loads(datos)["localizations"])
+                    return resp(200, {"localizations": locs})
+                return resp(200, {"items": [item]})
+
+            self.rutas["/videos?"] = videos_
+            self.rutas["/captions?"] = lambda u, c, dat, m: (caps.append((m, u)) or resp(200, {"items": []}))
+            self.rutas["api.telegram.org"] = lambda u, c, dat, m: resp(200, {"ok": True})
+
+            with open(evento, "w", encoding="utf-8") as f:
+                json.dump({"inputs": {"modo": "procesar", "video": f"https://youtu.be/{vid}",
+                                      "idiomas": "en", "solo_titulos": True}}, f)
+
+            env = {"GITHUB_EVENT_PATH": evento, "GITHUB_OUTPUT": salida_gh, "GITHUB_ACTIONS": "true",
+                   "YT_CLIENT_ID": "a", "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_PRINCIPAL": "c",
+                   "YT_REFRESH_TOKEN_IDIOMAS": "e", "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1",
+                   "YT_PROXY": ""}
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["idiomas", "toca"]), \
+                    redirect_stdout(buf):
+                cli.main()
+            out_txt = open(salida_gh, encoding="utf-8").read()
+            self.assertIn("video=_oculto", out_txt)
+            self.assertIn("oculto=1", out_txt)
+            self.assertIn("solo_titulos=1", out_txt)
+            self.assertNotIn(vid, out_txt)
+            self.assertIn(f"::add-mask::{vid}", buf.getvalue())
+            self.assertIn(f"::add-mask::{titulo}", buf.getvalue())
+
+            logs = []
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(traducir, "metadatos",
+                                      lambda c, t, de, idi, r, m=None: {"en": {"titulo": "Private EN",
+                                                                               "descripcion": "https://x.y/z"}}), \
+                    mock.patch.object(fuente, "bajar_audio", lambda *a: self.fail("no debía bajar audio")), \
+                    mock.patch.object(principal, "_guardar_ya", lambda *a: self.fail("nada al estado antes de publicar")), \
+                    redirect_stdout(io.StringIO()):
+                self.assertTrue(principal.procesar(CONF, ruta, vid, trabajo, ["en"], a_mano=True, oculto=True,
+                                                   forzar_solo_titulos=True, registro=logs.append))
+                self.assertTrue(principal.publicar(CONF, ruta, vid, trabajo, registro=logs.append, oculto=True))
+                huella_esperada = principal.huella_id(vid)
+
+            self.assertEqual(len(puts), 1)
+            self.assertEqual(caps, [])
+            estado_txt = json.dumps(principal.cargar(ruta))
+            self.assertNotIn(vid, estado_txt)
+            self.assertNotIn(titulo, estado_txt)
+            self.assertIn(huella_esperada, principal.cargar(ruta)["vistos"])
+            self.assertNotIn(vid, "\n".join(logs))
+            self.assertNotIn(titulo, "\n".join(logs))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_publicar_cero_confianza_rechaza_privado_sin_evento_solo_titulos(self):
+        from idiomas import youtube_edicion as ye
+        import io
+        from contextlib import redirect_stdout
+        d = tempfile.mkdtemp()
+        try:
+            vid, titulo = "privado0003", "Título Secreto Escalado"
+            ruta = os.path.join(d, "estado.json")
+            trabajo = os.path.join(d, "trabajo")
+            salida = os.path.join(trabajo, "salida", "_oculto")
+            os.makedirs(salida)
+            principal.guardar({"desde": "2026-12-01T00:00:00Z", "vistos": [], "videos": {}}, ruta)
+            with open(os.path.join(salida, "titulos_y_descripciones.json"), "w", encoding="utf-8") as f:
+                json.dump({"en": {"titulo": "Title EN", "descripcion": "https://x.y/z"}}, f)
+            with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
+                json.dump({"id": vid, "titulo": titulo, "idiomas": ["en"], "completos": [],
+                           "doblados": [], "corregir": {}, "oculto": True, "solo_titulos": True,
+                           "espanol": False, "avisos": []}, f)
+            evento = os.path.join(d, "ev.json")
+            with open(evento, "w", encoding="utf-8") as f:
+                json.dump({"inputs": {"modo": "procesar", "video": vid, "solo_titulos": False}}, f)
+            self.rutas["oauth2"] = resp(200, {"access_token": "t", "scope": ESCOPOS})
+            puts, caps = [], []
+
+            def videos_(url, cab, datos, metodo):
+                if metodo == "PUT":
+                    puts.append(json.loads(datos))
+                    return resp(200, {"localizations": json.loads(datos)["localizations"]})
+                return resp(200, {"items": [{
+                    "id": vid, "snippet": {"title": titulo, "channelId": CONF["canal_id"],
+                                           "defaultLanguage": "es-ES"},
+                    "status": {"privacyStatus": "private"}, "localizations": {}}]})
+
+            self.rutas["/videos?"] = videos_
+            self.rutas["/captions?"] = lambda u, c, dat, m: (caps.append((m, u)) or resp(200, {"items": []}))
+            self.rutas["api.telegram.org"] = lambda u, c, dat, m: resp(200, {"ok": True})
+
+            env = {"GITHUB_EVENT_PATH": evento, "GITHUB_ACTIONS": "true", "YT_CLIENT_ID": "a",
+                   "YT_CLIENT_SECRET": "b", "YT_REFRESH_TOKEN_IDIOMAS": "e",
+                   "TELEGRAM_ORDENES_TOKEN": "x", "TELEGRAM_CHAT_ID": "-1"}
+            with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+                # Aunque publicar.json diga solo_titulos=True, e incluso si se pasara solo_titulos_cli=True,
+                # GITHUB_EVENT_PATH tiene solo_titulos=False -> se rechaza.
+                ok = principal.publicar(CONF, ruta, vid, trabajo, registro=lambda *_: None,
+                                        oculto=True, solo_titulos_cli=True)
+                self.assertFalse(ok)
+                self.assertEqual(puts, [])
+                self.assertEqual(caps, [])
+
+                # youtube_edicion.publicar(..., permitir_privado=True) nunca sube subtítulos aunque se los pasen
+                os.makedirs(salida, exist_ok=True)
+                with open(os.path.join(salida, "titulos_y_descripciones.json"), "w", encoding="utf-8") as f:
+                    json.dump({"en": {"titulo": "Title EN", "descripcion": "https://x.y/z"}}, f)
+                open(os.path.join(salida, "subtitulos_es.srt"), "w", encoding="utf-8").write(
+                    "1\n00:00:00,000 --> 00:00:01,000\nHola\n")
+                open(os.path.join(salida, "subtitulos_fr.srt"), "w", encoding="utf-8").write(
+                    "1\n00:00:00,000 --> 00:00:01,000\nSalut\n")
+                hecho, _ = ye.publicar(CONF, vid, salida, ["fr"], registro=lambda *_: None,
+                                       idiomas=["en"], espanol=True, permitir_oculto=True, permitir_privado=True)
+                self.assertEqual(hecho["espanol"], [])
+                self.assertEqual(hecho["subtitulos"], [])
+                self.assertEqual(caps, [])
+                self.assertEqual(len(puts), 1)
+
+                # Y principal.publicar() también bloquea permitir_privado si hay subtitulos_*.srt en el directorio
+                with open(evento, "w", encoding="utf-8") as f:
+                    json.dump({"inputs": {"modo": "procesar", "video": vid, "solo_titulos": True}}, f)
+                with open(os.path.join(salida, "publicar.json"), "w", encoding="utf-8") as f:
+                    json.dump({"id": vid, "titulo": titulo, "idiomas": ["en"], "completos": [],
+                               "doblados": [], "corregir": {}, "oculto": True, "solo_titulos": True,
+                               "espanol": False, "avisos": []}, f)
+                puts.clear()
+                ok2 = principal.publicar(CONF, ruta, vid, trabajo, registro=lambda *_: None, oculto=True)
+                self.assertFalse(ok2)
+                self.assertEqual(puts, [])
+                self.assertEqual(caps, [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

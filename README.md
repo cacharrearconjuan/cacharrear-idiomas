@@ -87,28 +87,38 @@ Actions → **idiomas** → *Run workflow*:
   el idioma por defecto y las traducciones de título que ya tiene un vídeo (el de `video`, o el último largo público).
   La clave de edición se comprueba en un trabajo aparte (`diagnostico_edicion`): sin pip, sin yt-dlp ni edge-tts,
   con `python -B -I -S`.
-- `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal). Opcional: `idiomas`
-  (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español ya está subido, ni baja el audio.
-  Con `solo_titulos` marcado, solo títulos y descripciones de esos idiomas: sin proxy, sin audio y sin doblaje.
+- `procesar` con `video` = enlace o id: hace ese vídeo (público u oculto, y del canal; o programado/privado si marcas
+  `solo_titulos`). Opcional: `idiomas` (p. ej. `fr,hi`). Si solo pides idiomas de títulos (`en,pt-BR,ar`) y el español
+  ya está subido, ni baja el audio. Con `solo_titulos` marcado, solo títulos y descripciones de esos idiomas: sin
+  proxy, sin audio, sin subtítulos y sin doblaje.
 - `mirar`: lo mismo que hace solo cada 30 min.
 
-### Preparar un vídeo antes de programarlo (Oculto → Programado)
+### Preparar un vídeo antes de programarlo
 
-1. Sube el vídeo en **Oculto** (no Privado ni Programado: así yt-dlp puede bajarlo sin cookies).
-2. Lanza `procesar` con su enlace. Va en **modo discreto**: ni su id ni su título salen en el registro de Actions
-   (`::add-mask::` y se escribe «(oculto)»), ni en la rama `estado`, ni hay paquete en GitHub. Al grupo de Telegram
-   sí llega todo (título, enlace a Studio, audios).
-3. Sube los audios en Studio y pásalo a **Programado**. Cuando se publique, la ronda no lo repite: lo reconoce por
-   una huella irreversible de su id (`h:…`) en «vistos».
+Tienes dos opciones, ambas en **modo discreto** (ni su id ni su título salen en el registro de Actions con
+`::add-mask::`, ni en la rama `estado`, ni hay artefacto en GitHub; se guarda solo la huella HMAC `h:…` en
+«vistos» para que la ronda no lo repita al publicarse):
 
-Un vídeo privado o ya programado no se puede procesar (avisa de ponerlo en Oculto primero).
+- **Flujo completo (Oculto → Programado):**
+  1. Sube el vídeo en **Oculto** (no Privado ni Programado: así `yt-dlp` puede bajarlo sin cookies).
+  2. Lanza `procesar` con su enlace. Genera español, títulos, descripciones, subtítulos, doblaje y capítulos.
+  3. Sube los audios en Studio y pásalo a **Programado**.
+- **Solo títulos y descripciones (Programado/Privado + `solo_titulos`):**
+  1. Con el vídeo ya en **Privado / Programado** (o estreno `upcoming`), lanza `procesar` con su enlace y marca
+     `solo_titulos: true`.
+  2. Solo usa la API oficial de YouTube por OAuth (sin proxy, sin `yt-dlp`, sin cookies, sin subtítulos y sin
+     doblaje) para traducir/revisar `localizations` en modo discreto.
+  3. En `publicar` se verifica con seguridad cero-confianza desde `GITHUB_EVENT_PATH` que realmente se pidió
+     `modo=procesar` y `solo_titulos=true` (y que el paquete no contiene subtítulos).
+
+Un vídeo privado o ya programado sin `solo_titulos` se rechaza (avisa de ponerlo en Oculto o marcar `solo_titulos`).
 
 ## Reglas
 
 - Todo es público (repo, registros, artefactos y rama `estado`): solo se procesan vídeos del canal
-  `UC6efY3r4Oiy0ns4ZEAVw4_A`, públicos (o, pedidos a mano, ocultos en modo discreto). En el estado y los registros
-  no hay nada de vídeos privados u ocultos, ni direcciones de googlevideo, ni la IP de casa (`::add-mask::`,
-  `sin_urls`), ni claves.
+  `UC6efY3r4Oiy0ns4ZEAVw4_A`, públicos (o, pedidos a mano en modo discreto, ocultos; o privados/programados
+  exclusivamente con `solo_titulos: true`). En el estado y los registros no hay nada de vídeos privados u ocultos,
+  ni direcciones de googlevideo, ni la IP de casa (`::add-mask::`, `sin_urls`), ni claves.
 - Sin cookies de YouTube en la nube. Acciones fijadas por SHA y permisos mínimos; los secretos solo en los pasos
   que los usan.
 - Lo que se escribe a mano al lanzar el workflow (vídeo, idiomas) lo lee Python del propio evento

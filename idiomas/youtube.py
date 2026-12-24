@@ -53,7 +53,7 @@ def _video(v):
             "canal": sn.get("channelId", ""), "privacidad": st.get("privacyStatus", ""),
             "emision": sn.get("liveBroadcastContent", "none"), "segundos": seg,
             "directo": bool(v.get("liveStreamingDetails")) and seg >= DIRECTO_MIN_S,
-            "publicado": sn.get("publishedAt", "")}
+            "publicado": sn.get("publishedAt", ""), "publish_at": st.get("publishAt", "")}
 
 
 def videos(acceso, ids):
@@ -68,10 +68,10 @@ def videos(acceso, ids):
     return out
 
 
-def localizaciones(acceso, yt_id, conf, permitir_oculto=False):
+def localizaciones(acceso, yt_id, conf, permitir_oculto=False, permitir_privado=False):
     """Solo lectura (1 unidad): idioma por defecto y qué traducciones de título y descripción tiene el vídeo.
-    None si no existe, no es del canal o no es público (u oculto, con `permitir_oculto`): entonces no se dice nada
-    más de él."""
+    None si no existe, no es del canal o no es público (u oculto con `permitir_oculto`, o privado con
+    `permitir_privado`): entonces no se dice nada más de él."""
     r = red.pedir(f"{API}/videos?part=snippet,status,localizations&id={yt_id}",
                   cabeceras={"Authorization": "Bearer " + acceso}, timeout=30)
     if not r.ok:
@@ -81,7 +81,8 @@ def localizaciones(acceso, yt_id, conf, permitir_oculto=False):
         return None
     v = items[0]
     sn, st = v.get("snippet") or {}, v.get("status") or {}
-    validos = ("public", "unlisted") if permitir_oculto else ("public",)
+    validos = ("public", "unlisted", "private") if permitir_privado else (
+        ("public", "unlisted") if permitir_oculto else ("public",))
     if sn.get("channelId") != conf["canal_id"] or st.get("privacyStatus") not in validos:
         return None
     return {"default_language": sn.get("defaultLanguage") or "",
@@ -109,23 +110,27 @@ def subidas(acceso, n=15):
     return item["id"], videos(acceso, [i for i in ids if i])
 
 
-def motivo_no_vale(v, conf, a_mano=False, permitir_oculto=False):
+def motivo_no_vale(v, conf, a_mano=False, permitir_oculto=False, solo_titulos=False):
     """"" si el vídeo se puede procesar; si no, por qué (sin dar su título: el registro es público). Un vídeo
-    oculto solo vale pedido a mano (`a_mano` y `permitir_oculto`: modo discreto); uno privado o programado, nunca
-    (sin cookies, yt-dlp no puede bajarlo)."""
+    oculto solo vale pedido a mano (`a_mano` y `permitir_oculto`: modo discreto). Un vídeo privado o estreno
+    programado (`upcoming`) solo vale con `a_mano=True` y `solo_titulos=True` (solo API de títulos y descripciones,
+    sin bajar audio ni usar cookies)."""
     if not v:
         return "no existe o no se puede leer"
     if v["canal"] != conf["canal_id"]:
         return "no es de Cacharrear con Juan"
-    if v["privacidad"] == "private":
-        return ("es privado o está programado (ponlo en Oculto, pídelo y, cuando acabe, prográmalo)" if a_mano
+    priv_ok = bool(a_mano and solo_titulos)
+    if v["privacidad"] == "private" and not priv_ok:
+        return ("es privado o está programado (ponlo en Oculto, pídelo y, cuando acabe, prográmalo; "
+                "o marca solo_titulos para traducir título y descripción sin bajar audio)" if a_mano
                 else "no es público")
-    if v["privacidad"] == "unlisted" and not (a_mano and permitir_oculto):
+    if v["privacidad"] == "unlisted" and not (a_mano and (permitir_oculto or priv_ok)):
         return "no es público"
-    if v["privacidad"] not in ("public", "unlisted"):
+    if v["privacidad"] not in ("public", "unlisted", "private"):
         return "no es público"
     if v["emision"] != "none":
-        return "es un estreno o un directo que aún no ha terminado"
+        if not (priv_ok and v["emision"] == "upcoming"):
+            return "es un estreno o un directo que aún no ha terminado"
     if v["segundos"] < conf.get("min_segundos", 181):
         return "es un Short"
     if v["directo"]:

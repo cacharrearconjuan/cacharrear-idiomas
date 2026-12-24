@@ -17,7 +17,7 @@ on:
         required: false
         default: ""
       solo_titulos:
-        description: "Procesar: solo títulos y descripciones (sin bajar audio, sin proxy ni doblaje)"
+        description: "Procesar: solo títulos y descripciones (sin proxy, audio ni doblaje; también vale para vídeos programados/privados en modo discreto)"
         type: boolean
         required: false
         default: false

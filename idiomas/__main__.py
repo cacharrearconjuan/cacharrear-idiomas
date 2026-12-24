@@ -51,22 +51,23 @@ def main():
         # pendiente. Solo un id que vale llega a los pasos siguientes (y a sus registros)
         if (ent.get("modo") or "mirar") == "procesar":
             vid, oculto = youtube.id_de(ent.get("video")), False
+            solo = str(ent.get("solo_titulos") or "").lower() in ("1", "true")
             if not vid:
                 entregar.mandar("🌍 Para procesar hace falta el enlace o el id del vídeo.")
             else:
               try:
                 vs = youtube.videos(youtube.token_acceso(), [vid])
                 v = vs[0] if vs else None
-                motivo = youtube.motivo_no_vale(v, conf, a_mano=True, permitir_oculto=True)
+                motivo = youtube.motivo_no_vale(v, conf, a_mano=True, permitir_oculto=True, solo_titulos=solo)
                 if motivo:
                     print(f"[toca] el vídeo pedido no vale: {motivo}")
                     entregar.mandar(f"🌍 No saco idiomas de https://youtu.be/{vid}: {motivo}.")
                     vid = ""
-                elif v["privacidad"] == "unlisted":
+                elif v["privacidad"] in ("unlisted", "private") or v.get("emision") == "upcoming":
                     oculto = True               # (hasta aquí nada ha escrito el id)
                     principal.enmascarar(vid)
                     principal.enmascarar(v["titulo"])
-                    print("[toca] vídeo oculto pedido a mano: modo discreto (ni id ni título en el registro)")
+                    print("[toca] vídeo no público pedido a mano: modo discreto (ni id ni título en el registro)")
               except Exception as ex:  # noqa: BLE001 (un pedido puede ser un vídeo oculto: ni traza ni datos)
                 print(f"[toca] fallo al mirar el vídeo pedido ({type(ex).__name__})")
                 entregar.mandar(f"⚠️ 🌍 No he podido mirar el vídeo pedido ({type(ex).__name__}). Pídelo otra vez.")
@@ -74,7 +75,6 @@ def main():
             principal.salida_github("video", "_oculto" if oculto else vid)
             principal.salida_github("a_mano", "1" if vid else "")
             principal.salida_github("oculto", "1" if oculto else "0")
-            solo = str(ent.get("solo_titulos") or "").lower() in ("1", "true")
             principal.salida_github("solo_titulos", "1" if (vid and solo) else "")
         else:
             _ronda(conf, x.estado)
@@ -93,7 +93,7 @@ def main():
     idiomas = x.idiomas or (ent.get("idiomas") if (x.a_mano or oculto) else "") or ""
     try:
         if x.modo == "publicar":
-            ok = principal.publicar(conf, x.estado, vid, x.trabajo, oculto=oculto)
+            ok = principal.publicar(conf, x.estado, vid, x.trabajo, oculto=oculto, solo_titulos_cli=x.solo_titulos)
         else:
             ok = principal.procesar(conf, x.estado, vid, x.trabajo,
                                     [i.strip() for i in idiomas.split(",") if i.strip()] or None,
