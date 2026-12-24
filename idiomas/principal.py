@@ -305,9 +305,10 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     acceso = youtube.token_acceso()
     vs = youtube.videos(acceso, [yt_id])
     v = vs[0] if vs else None
-    # Oculto solo si se pidió así desde el principio («toca» ya lo vio oculto): uno que pasa a Oculto a mitad no se
-    # cuela por otro camino (se avisa y ya)
-    motivo = youtube.motivo_no_vale(v, conf, a_mano=a_mano, permitir_oculto=oculto)
+    # Privado o estreno programado solo se acepta cuando se pidió explícitamente a mano con solo_titulos=true
+    solo_titulos_explicito = bool(a_mano and forzar_solo_titulos)
+    motivo = youtube.motivo_no_vale(
+        v, conf, a_mano=a_mano, permitir_oculto=oculto, solo_titulos=solo_titulos_explicito)
     if motivo:                                      # (ni el id ni el título en el registro: es público)
         registro(f"[procesar] el vídeo pedido no vale: {motivo}")
         if a_mano:
@@ -317,7 +318,10 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
             _cambiar(ruta_estado, yt_id, lambda x: False if fuera else x.update(
                 estado="descartado", error=motivo, actualizado=iso(ahora())))
         return False
-    discreto = bool(oculto)
+    privado_solo_tit = bool(solo_titulos_explicito and v and (
+        v["privacidad"] == "private" or v.get("emision") == "upcoming"))
+    discreto = bool(oculto or privado_solo_tit)
+    permitir_privado = bool(discreto and solo_titulos_explicito)
     if discreto:
         # Nada en el estado (ni id ni título) y nada de este vídeo en el registro público
         enmascarar(yt_id)
@@ -380,7 +384,8 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     info = None
     for intento in range(2):
         try:
-            info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf, permitir_oculto=discreto)
+            info = youtube.localizaciones(youtube.token_acceso(), yt_id, conf,
+                                          permitir_oculto=discreto, permitir_privado=permitir_privado)
             break
         except youtube.FalloYouTube as ex:
             registro(f"[procesar] no se pudieron leer las traducciones de YouTube ({red.sin_urls(ex)[:80]})")
@@ -388,11 +393,15 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
                 fallar(f"no se pudieron leer las traducciones de YouTube: {red.sin_urls(ex)[:120]}")
                 return False
             time.sleep(3)
-    if info is None:                                # (ya no es público u oculto, o no es del canal)
+    if info is None:                                # (ya no es público/oculto/privado permitido, o no es del canal)
         limpiar()
         if discreto:
-            entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no está en Oculto (¿privado o programado?): no he hecho nada. "
-                            "Ponlo en Oculto y pídelo otra vez.")
+            if permitir_privado:
+                entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no es accesible en el canal: no he hecho nada. "
+                                "Comprueba su visibilidad y pídelo otra vez.")
+            else:
+                entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no está en Oculto (¿privado o programado?): no he hecho nada. "
+                                "Ponlo en Oculto y pídelo otra vez.")
         else:
             _cambiar(ruta_estado, yt_id, lambda x: False)
             if a_mano:
@@ -515,12 +524,17 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     except youtube.FalloYouTube as ex:
         fallar(str(ex))
         return False
-    validos = ("public", "unlisted") if discreto else ("public",)
+    validos = ("public", "unlisted", "private") if permitir_privado else (
+        ("public", "unlisted") if discreto else ("public",))
     if not vs or vs[0]["privacidad"] not in validos:
         limpiar()
         if discreto:
-            entregar.mandar(f"🔒 🌍 «{v['titulo']}» ha pasado a privado o programado mientras se preparaba: no he "
-                            "subido nada. Ponlo en Oculto y pídelo otra vez.")
+            if permitir_privado:
+                entregar.mandar(f"🔒 🌍 «{v['titulo']}» ya no es accesible en el canal: no he subido nada. "
+                                "Comprueba su visibilidad y pídelo otra vez.")
+            else:
+                entregar.mandar(f"🔒 🌍 «{v['titulo']}» ha pasado a privado o programado mientras se preparaba: no he "
+                                "subido nada. Ponlo en Oculto y pídelo otra vez.")
         else:
             _cambiar(ruta_estado, yt_id, lambda x: False)
         registro("[procesar] el vídeo ha dejado de ser público mientras se preparaba: no entrego nada")
@@ -562,7 +576,23 @@ def procesar(conf, ruta_estado, yt_id, trabajo, idiomas=None, a_mano=False, regi
     return True
 
 
-def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
+def _evento_autoriza_privado(solo_titulos_cli=False):
+    """Seguridad cero-confianza: solo autoriza vídeos privados si el evento de GitHub (GITHUB_EVENT_PATH) pidió
+    explícitamente modo=procesar y solo_titulos=true. Si no hay evento (ejecución local/tests), acepta el flag
+    explícito solo_titulos_cli."""
+    ruta_ev = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if ruta_ev:
+        try:
+            with open(ruta_ev, encoding="utf-8") as f:
+                ent = (json.load(f) or {}).get("inputs") or {}
+        except (OSError, ValueError, AttributeError):
+            return False
+        return (ent.get("modo") == "procesar"
+                and str(ent.get("solo_titulos") or "").lower() in ("1", "true"))
+    return bool(solo_titulos_cli)
+
+
+def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False, solo_titulos_cli=False):
     """Paso aparte (es el único que ve la clave de edición): sube a YouTube los títulos, descripciones y
     subtítulos del paquete que dejó `procesar`, y manda a Telegram solo lo que hay que subir a mano (el audio
     doblado). True si llegó a Telegram; None si no había nada que publicar."""
@@ -579,6 +609,16 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
     if bool(info.get("oculto")) != discreto:
         registro("[publicar] el paquete no coincide con lo pedido (oculto o no): no publico nada")
         return False
+    # Cero-confianza para vídeos privados: ni publicar.json ni env pueden habilitarlo sin evento + paquete limpio
+    paquete_sin_subtitulos = (
+        not (info.get("completos") or [])
+        and not bool(info.get("espanol"))
+        and bool(info.get("solo_titulos"))
+        and not os.path.exists(os.path.join(salida, "subtitulos_es.srt"))
+        and not any(n.startswith("subtitulos_") and n.endswith(".srt")
+                    for n in (os.listdir(salida) if os.path.isdir(salida) else []))
+    )
+    permitir_privado = bool(discreto and _evento_autoriza_privado(solo_titulos_cli) and paquete_sin_subtitulos)
     if discreto:
         enmascarar(yt_id)
         enmascarar(info.get("titulo"))
@@ -587,9 +627,11 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
         avisos = list(info.get("avisos") or [])
         hecho = youtube_edicion.vacio()
         if conf.get("publicar_en_youtube", True):
-            hecho, av = youtube_edicion.publicar(conf, yt_id, salida, info.get("completos") or [], registro,
-                                                 idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
-                                                 espanol=bool(info.get("espanol")), permitir_oculto=discreto)
+            hecho, av = youtube_edicion.publicar(
+                conf, yt_id, salida, info.get("completos") or [], registro,
+                idiomas=info.get("idiomas") or [], corregir=info.get("corregir") or {},
+                espanol=bool(info.get("espanol")), permitir_oculto=discreto,
+                permitir_privado=permitir_privado)
             avisos += av
             if not discreto:                        # (vídeo público: los avisos también van al registro; los de uno
                 for a in av:                        #  oculto pueden citar su texto: solo a Telegram)
@@ -597,8 +639,12 @@ def publicar(conf, ruta_estado, yt_id, trabajo, registro=print, oculto=False):
             if any("no es público" in a or "no es del canal" in a for a in av):
                 shutil.rmtree(salida, ignore_errors=True)   # (que el artefacto público no lo suba)
                 if discreto:
-                    entregar.mandar(f"🔒 🌍 «{info.get('titulo')}» ya no está en Oculto (¿privado o programado?): no he "
-                                    "subido nada. Ponlo en Oculto y pídelo otra vez.")
+                    if permitir_privado:
+                        entregar.mandar(f"🔒 🌍 «{info.get('titulo')}» ya no es accesible en el canal: no he "
+                                        "subido nada. Comprueba su visibilidad y pídelo otra vez.")
+                    else:
+                        entregar.mandar(f"🔒 🌍 «{info.get('titulo')}» ya no está en Oculto (¿privado o programado?): no he "
+                                        "subido nada. Ponlo en Oculto y pídelo otra vez.")
                 else:
                     _cambiar(ruta_estado, yt_id, lambda x: False)
                 registro("[publicar] el vídeo ya no es público: no entrego nada")
