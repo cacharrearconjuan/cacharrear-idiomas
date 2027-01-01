@@ -2,10 +2,33 @@
  "desde": "2026-12-20T21:22:47Z",
  "videos": {
   "L7kfTisPvUY": {
-   "actualizado": "2027-01-01T15:36:07Z",
-   "estado": "procesando",
+   "actualizado": "2027-01-01T15:43:53Z",
+   "doblados": [
+    "fr",
+    "hi",
+    "zh-CN"
+   ],
+   "estado": "preparado",
+   "idiomas": [
+    "fr",
+    "hi",
+    "id",
+    "ru",
+    "zh-CN"
+   ],
    "intentos": 1,
    "publicado": "2027-01-01T15:15:23Z",
+   "revisados": [
+    "ar",
+    "en",
+    "es",
+    "fr",
+    "hi",
+    "id",
+    "pt-BR",
+    "ru",
+    "zh-CN"
+   ],
    "titulo": "¡Creé esta WEB para PS5 Y2JB! YouTube PKG de Sony en 1 Clic (Hasta 13.60 y Lista para 14.xx)",
    "trabajo_id": "53159648690-1"
   },
