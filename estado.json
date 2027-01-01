@@ -2,13 +2,38 @@
  "desde": "2026-12-20T21:22:47Z",
  "videos": {
   "L7kfTisPvUY": {
-   "actualizado": "2027-01-01T15:43:53Z",
+   "actualizado": "2027-01-01T15:52:19Z",
    "doblados": [
     "fr",
     "hi",
     "zh-CN"
    ],
-   "estado": "preparado",
+   "en_youtube": {
+    "corregidos": [
+     "en",
+     "pt-BR"
+    ],
+    "espanol": [],
+    "espanol_ya_estaba": [
+     "es"
+    ],
+    "subtitulos": [
+     "fr",
+     "hi",
+     "id",
+     "ru",
+     "zh-CN"
+    ],
+    "titulos": [
+     "ar",
+     "fr",
+     "hi",
+     "id",
+     "ru",
+     "zh-CN"
+    ]
+   },
+   "estado": "hecho",
    "idiomas": [
     "fr",
     "hi",
@@ -29,8 +54,7 @@
     "ru",
     "zh-CN"
    ],
-   "titulo": "¡Creé esta WEB para PS5 Y2JB! YouTube PKG de Sony en 1 Clic (Hasta 13.60 y Lista para 14.xx)",
-   "trabajo_id": "53159648690-1"
+   "titulo": "¡Creé esta WEB para PS5 Y2JB! YouTube PKG de Sony en 1 Clic (Hasta 13.60 y Lista para 14.xx)"
   },
   "qBd27RUu-D4": {
    "actualizado": "2026-12-21T16:11:12Z",
